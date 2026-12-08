@@ -287,6 +287,11 @@ const ALL_TESTS = [
         category: 'cloudpc', source: 'cloudpc'
     },
     {
+        id: 'C-PKI-01', name: 'Certificate Revocation Endpoints',
+        description: 'Collects the certificate chains the AVD and Arc endpoints actually present, then verifies each chain\u2019s OCSP and CRL endpoints (e.g. oneocsp.microsoft.com, crl2.microsoft.com, ocsp/crl3/crl4.digicert.com) on the machine WinHTTP route. Responses are validated by content, so proxy block pages cannot pass, and failures are re-checked with Windows\u2019 own certificate retrieval (WPAD/PAC-aware).',
+        category: 'cloudpc', source: 'cloudpc'
+    },
+    {
         id: 'C-ARC-01', name: 'Arc Agent Health',
         description: 'AVD Hybrid only — Azure Connected Machine Agent (himds + GCArcService + ExtensionService) status, agent version, and heartbeat freshness. Reports "Not applicable" on non-Arc hosts.',
         category: 'cloudpc', source: 'cloudpc'
@@ -319,6 +324,16 @@ const ALL_TESTS = [
     {
         id: 'C-NET-01', name: 'IMDS Metadata',
         description: 'Azure Instance Metadata Service — VM size, region, subscription',
+        category: 'cloudpc', source: 'cloudpc'
+    },
+    {
+        id: 'C-TCP-03', name: 'CPC DNS Resolution Performance',
+        description: 'Pure OS DNS resolution timing from the Cloud PC (requires current scanner)',
+        category: 'cloudpc', source: 'cloudpc'
+    },
+    {
+        id: 'C-B-TCP-03', name: 'CPC Browser Endpoint Timing',
+        description: 'Browser DNS + TCP + TLS timing from the Cloud PC; not pure DNS latency',
         category: 'cloudpc', source: 'cloudpc'
     },
     {
