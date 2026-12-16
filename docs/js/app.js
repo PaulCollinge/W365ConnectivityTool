@@ -3934,17 +3934,18 @@ async function updateKeyFindings(results) {
             `</div></div>`;
     }
 
+    const renderRow = it =>
+        `<div class="kf-row ${it.cls === 'kf-path' ? 'kf-info' : it.cls}">` +
+            `<span class="kf-dot"></span>` +
+            `<span class="kf-row-label">${it.label}</span>` +
+            `<span class="kf-row-val">${it.value}${it.sub ? `<span class="kf-sub">${it.sub}</span>` : ''}</span>` +
+        `</div>`;
+
     // Confirmed-correct disclosure (collapsed by default).
     let confirmedHtml = '';
     if (confirmed.length > 0) {
         const metaPreview = confirmed.slice(0, 8).map(c => c.label).join(' · ');
-        const rowsHtml = confirmed.map(it =>
-            `<div class="kf-row ${it.cls}">` +
-                `<span class="kf-dot"></span>` +
-                `<span class="kf-row-label">${it.label}</span>` +
-                `<span class="kf-row-val">${it.value}${it.sub ? `<span class="kf-sub">${it.sub}</span>` : ''}</span>` +
-            `</div>`
-        ).join('');
+        const rowsHtml = confirmed.map(renderRow).join('');
         // Auto-expand when there is nothing demanding attention, so the all-clear
         // state still shows evidence without an extra click.
         const startOpen = false;
@@ -3960,9 +3961,7 @@ async function updateKeyFindings(results) {
             `</div>`;
     }
 
-    const observationHtml = observations.map(it =>
-        `<div class="kf-row kf-info"><span class="kf-row-label">${it.label}</span>` +
-        `<span class="kf-row-val">${it.value}<span class="kf-sub">${it.sub}</span></span></div>`).join('');
+    const observationHtml = observations.map(renderRow).join('');
     content.innerHTML = topHtml + (attention.length || !observations.length ? bandHtml : '') + observationHtml + confirmedHtml;
     applyAutomaticTextDirection(panel);
     panel.classList.remove('hidden');
