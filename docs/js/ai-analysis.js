@@ -507,14 +507,9 @@ function runAnalysisEngine(results) {
             ? formatDistanceKmMi(upstreamTunnel.distanceKm)
             : `~${Math.round(upstreamTunnel.distanceKm)} km`;
         const ispStr = egressIsp ? ` (egress ISP: ${egressIsp})` : '';
-        const ambiguity = upstreamTunnel.scannerRan
-            ? 'The local scanner confirmed no VPN adapter exists on this device, so the tunnelling is happening on an upstream device.'
-            : 'No local VPN adapter could be inspected (run the Local Scanner to confirm). If this device has no VPN client of its own, the tunnelling is happening on an upstream device.';
-        findings.push(finding(SEV.WARNING, 'Upstream / router-level tunnel — remote egress detected',
-            `Your traffic exits the internet ${distStr} from your physical location${ispStr}, but no VPN adapter is present on this PC. ${ambiguity} ` +
-            'This is the signature of a router-level VPN (for example a travel router running WireGuard) or ISP backhaul: Windows 365 / Direct Stream traffic is hairpinned through that remote site, adding round-trip latency to every packet. ' +
-            'Because Azure Front Door selects the edge nearest your EGRESS (not your physical location), this also steers the AFD edge — and the AFD-selected RD gateway region — to the remote egress, so both appear far from you and the overall path is suboptimal. Fixing the egress restores a local AFD edge and gateway.',
-            'Split-tunnel Windows 365 at the upstream device so Direct Stream egresses locally: exclude the W365 ranges (40.64.144.0/20 TCP/443 and 51.5.0.0/16 UDP/3478) and FQDNs (*.wvd.microsoft.com, *.infra.windows365.microsoft.com, turn.azure.com) from the router/VPN tunnel — or disable the tunnel for the Cloud PC session.'));
+        findings.push(finding(SEV.INFO, 'Distant HTTPS egress',
+            `Estimated device and HTTPS exit locations differ by ${distStr}${ispStr}. This may reflect a VPN, provider routing or inaccurate location data.`,
+            'Compare Gateway latency and the Gateway and TURN routing checks before changing network policy.'));
     }
 
     // ── 1. WiFi signal ──
@@ -630,12 +625,9 @@ function runAnalysisEngine(results) {
         }
     });
 
-    // ── 6. DNS hijacking ──
-    const dnsHijack = r('L-TCP-08');
-    if (dnsHijack && dnsHijack.status !== 'Passed' && dnsHijack.status !== 'Skipped') {
-        findings.push(finding(SEV.WARNING, 'DNS hijacking detected',
-            `DNS responses are being modified — queries for non-existent domains are not returning NXDOMAIN. ${dnsHijack.resultValue}`,
-            'Verify DNS resolver configuration. Use a direct DNS resolver (e.g. 8.8.8.8 or corporate DNS) and confirm NXDOMAIN is returned for non-existent domains.'));
+    for (const check of dnsObservations(r)) {
+        if (check.issue) findings.push(finding(SEV.WARNING, check.label, check.value,
+            check.advice));
     }
 
     // ── 7. VPN / Proxy / SWG ──
@@ -854,55 +846,6 @@ function runAnalysisEngine(results) {
             'Verify split tunnelling is configured for W365 endpoints. Check if a proxy is intercepting Direct Stream WebSocket traffic.'));
     }
 
-    // ── 17. Egress analysis (Test 27) ──
-    const egress = r('27');
-    if (egress && egress.status !== 'Passed' && egress.status !== 'Skipped') {
-        if (isSatellite) {
-            // Satellite gateway GeoIP is the ground-station location, not the user's physical
-            // location. Distance warnings between GPS location and satellite egress are expected.
-            findings.push(finding(SEV.INFO, 'Gateway distance — expected on satellite/in-flight WiFi',
-                `${egress.resultValue} — On satellite and in-flight internet, traffic exits through the provider's ground station, which may be far from the device's GPS location. This is normal and not a routing problem.`,
-                'No action needed. Satellite internet routes through fixed ground stations regardless of aircraft position.'));
-        } else {
-            // Distinguish two completely different failure modes:
-            //   (a) Geographic: gateway is far from egress (real backhaul/VPN hairpin).
-            //       Body contains "⚠ Gateway is far".
-            //   (b) Constrained access link: gateway is local but the access link is slow
-            //       (mobile/transit Wi-Fi, congested home broadband). The "may not be
-            //       egressing locally" verdict in older scanner builds could fire on
-            //       latency alone — do not parrot that as "split-tunnel" remediation,
-            //       since rerouting will make nothing better.
-            const detail = (egress.detailedInfo || '');
-            const isReallyNonLocal = /⚠\s*Gateway is far/i.test(detail);
-            const isLocalGw = /✓\s*Gateway is near your egress location/i.test(detail);
-            const bwMbps = bw ? parseMbps(bw.resultValue) : NaN;
-            const isConstrainedLink = !isNaN(bwMbps) && bwMbps < 5;
-
-            if (isReallyNonLocal) {
-                findings.push(finding(egress.status === 'Failed' ? SEV.CRITICAL : SEV.WARNING,
-                    'Non-local egress detected',
-                    `Direct Stream traffic appears to be backhauling: ${egress.resultValue}`,
-                    'Configure split tunnelling so W365 traffic exits directly from the user\'s local internet connection.'));
-            } else if (isLocalGw && isConstrainedLink) {
-                findings.push(finding(SEV.WARNING, 'Constrained access network',
-                    `Gateway is geographically local (egress and gateway in the same city) but the access link is the bottleneck (${bwMbps.toFixed(1)} Mbps). This is typical of mobile, transit (train/aircraft) or congested Wi-Fi — rerouting traffic will not improve it.`,
-                    'Use a wired or higher-bandwidth Wi-Fi network if available. Avoid bandwidth-heavy background activity during the session.'));
-            } else if (isLocalGw) {
-                // Gateway local, link not measurably constrained — most likely a transient
-                // probe outlier; surface as informational so the user isn't alarmed.
-                findings.push(finding(SEV.INFO, 'Gateway local, transient latency observed',
-                    `${egress.resultValue} — gateway is geographically adjacent to your egress; latency variance is most likely access-link or path congestion rather than a routing/backhaul problem.`,
-                    null));
-            } else {
-                // Original generic fallback for builds that don't emit the geo markers.
-                findings.push(finding(egress.status === 'Failed' ? SEV.CRITICAL : SEV.WARNING,
-                    'Non-local egress detected',
-                    `Direct Stream traffic is not egressing locally: ${egress.resultValue}`,
-                    'Configure split tunnelling so W365 traffic exits directly from the user\'s local internet connection.'));
-            }
-        }
-    }
-
     // ── 18. Endpoint reachability ──
     const ep = r('L-EP-01') || r('B-EP-01');
     if (ep && (ep.status === 'Failed' || ep.status === 'Error')) {
@@ -913,23 +856,6 @@ function runAnalysisEngine(results) {
         findings.push(finding(SEV.WARNING, 'Some endpoints have connectivity issues',
             ep.resultValue,
             'Review the detailed endpoint list for timeouts or slow responses. Partial failures can cause intermittent login or session issues.'));
-    }
-
-    // ── 19. DNS performance ──
-    // Prefer L-TCP-03 (scanner — pure DNS timing); fall back to B-TCP-03 (browser — DNS+TCP+TLS combined)
-    const dns = r('L-TCP-03') || r('B-TCP-03');
-    const dnsIsPure = !!r('L-TCP-03');
-    if (dns) {
-        const avg = parseMs(dns.resultValue);
-        if (!isNaN(avg) && avg > 1000) {
-            findings.push(finding(SEV.CRITICAL, 'Very slow DNS resolution',
-                `DNS resolution is averaging ${avg.toFixed(0)} ms${dnsIsPure ? '' : ' (includes TCP+TLS overhead)'} — this delays every new connection and service discovery operation.`,
-                'Check DNS server responsiveness. Consider using a faster resolver or reducing DNS chain depth. Verify no DNS sinkhole or inspection is adding delay.'));
-        } else if (!isNaN(avg) && avg > 500) {
-            findings.push(finding(SEV.WARNING, 'Slow DNS resolution',
-                `DNS resolution averaging ${avg.toFixed(0)} ms${dnsIsPure ? '' : ' (includes TCP+TLS overhead)'} — above the 500 ms target.`,
-                'Check DNS server load and network path to the resolver.'));
-        }
     }
 
     // ── 20. Teams optimisation ──
@@ -992,14 +918,6 @@ function runAnalysisEngine(results) {
             'Check the certificate chain and TLS inspection settings on the host.'));
     }
 
-    // CPC-4: DNS hijacking on Cloud PC
-    const cpcDns = r('C-TCP-08');
-    if (cpcDns && (cpcDns.status === 'Warning' || cpcDns.status === 'Failed')) {
-        findings.push(finding(SEV.WARNING, 'DNS hijacking on Cloud PC',
-            cpcDns.resultValue || 'DNS resolution on the Cloud PC is being intercepted.',
-            'Check the DNS configuration on the Cloud PC virtual network. Ensure it uses Azure DNS or corporate DNS without interception.'));
-    }
-
     // CPC-5: Cloud PC network info — not Microsoft/Azure ISP
     const cpcNet = r('C-LE-02');
     if (cpcNet && cpcNet.status === 'Passed' && cpcNet.resultValue) {
@@ -1040,22 +958,6 @@ function runAnalysisEngine(results) {
         findings.push(finding(SEV.CRITICAL, 'Group Policy forcing TCP transport',
             'A Group Policy setting is disabling UDP transport, and the active session is confirmed using TCP. This is a policy-caused degradation.',
             'Remove the fClientDisableUDP=1 or SelectTransport=2 policy. See https://learn.microsoft.com/azure/virtual-desktop/configure-rdp-shortpath'));
-    }
-
-    // Correlation 4: High latency + non-local egress = traffic routing issue.
-    // Only fire when test 27 actually identified geographic backhaul ("Gateway
-    // is far"). Latency on a constrained access link to a geographically local
-    // gateway is NOT a routing problem and the split-tunnel remediation will
-    // make nothing better — those are surfaced separately above.
-    const sessionAvg = session ? parseMs(session.resultValue) : NaN;
-    const egressDetail = egress ? (egress.detailedInfo || '') : '';
-    const egressIsGeoBackhaul = egress
-        && (egress.status === 'Failed' || egress.status === 'Warning')
-        && /⚠\s*Gateway is far/i.test(egressDetail);
-    if (!isNaN(sessionAvg) && sessionAvg > THRESHOLDS.sessionLatency.warning && egressIsGeoBackhaul) {
-        findings.push(finding(SEV.CRITICAL, 'High latency due to non-local egress',
-            `Session latency is ${sessionAvg.toFixed(0)} ms and Direct Stream traffic is backhauling through a remote gateway. The indirect routing path is adding significant delay.`,
-            'Configure split tunnelling so W365 traffic exits directly from the user\'s local internet connection.'));
     }
 
     // Correlation 5: Firewall blocking UDP 3478 + TURN unreachable
@@ -1110,13 +1012,11 @@ function runAnalysisEngine(results) {
                     !(dnsCC === 'eu' && ['gb','de','fr','nl','ie','be','at','ch','se','no','dk','fi','es','it','pt','pl','cz'].includes(userCC));
                 if (isMismatch) {
                     const dnsNames = dnsHostnames.slice(0, 2).join(', ');
-                    findings.push(finding(SEV.WARNING,
-                        'DNS servers are in a different region from user',
+                    findings.push(finding(SEV.INFO,
+                        'Possible DNS region difference',
                         `Your DNS servers (${dnsNames}) appear to be in the "${dnsRegion.toUpperCase()}" region, but you are located in ${userCountry}. `
-                        + 'Client DNS resolves world.relay.avd.microsoft.com via Azure Traffic Manager, which returns a TURN relay based on DNS resolver location. '
-                        + 'However, the actual Direct Stream session TURN relay is assigned by the Direct Stream gateway via CRLB anycast routing based on network proximity — not client DNS. '
-                        + 'This DNS mismatch does not affect session quality, but indicates your DNS resolvers are not local to the user.',
-                        'This is informational — session TURN relay selection is not affected. If other ATM-routed services are impacted, consider using DNS resolvers local to the user, or public resolvers with EDNS Client Subnet support.'));
+                        + 'Resolver names do not establish the location of an active TURN connection.',
+                        'Compare the resolver configuration with the expected network policy.'));
                 }
             }
         }
@@ -1137,14 +1037,12 @@ function runAnalysisEngine(results) {
             const scannerRegion = scannerTurnVal;
             // Check if they reference different Azure regions
             if (!scannerRegion.includes(browserRegion)) {
-                findings.push(finding(SEV.WARNING,
-                    'TURN relay differs between scanner and browser',
+                findings.push(finding(SEV.INFO,
+                    'TURN DNS answers differ between scanner and browser',
                     `Scanner resolved TURN relay to: ${turnLoc.resultValue}\n`
                     + `Browser resolved TURN relay to: ${browserRegion} region\n`
-                    + 'This happens when the scanner uses corporate DNS (via VPN) while the browser resolves via a local SWG/proxy. '
-                    + 'However, the actual Direct Stream session TURN relay is assigned by the Direct Stream gateway via CRLB anycast — not by client DNS resolution. '
-                    + 'This mismatch indicates different DNS paths but does not affect session TURN relay selection.',
-                    'This is informational. The session TURN relay is correctly assigned regardless of client DNS. The mismatch indicates different DNS resolver paths between the scanner (OS DNS) and browser (SWG/local DNS).'));
+                    + 'DNS answers can vary by resolver and time.',
+                    'Check the active transport in Windows App. DNS alone cannot identify the selected session relay.'));
             }
         }
     }
@@ -1588,4 +1486,25 @@ function showPromptModal(prompt) {
 function escapeHtml(str) {
     if (!str) return '';
     return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function dnsObservations(lookup) {
+    const observations = [];
+    for (const [side, prefix] of [['Device', 'L'], ['Host', 'C']]) {
+        const answers = lookup(`${prefix}-TCP-08`);
+        const timing = lookup(`${prefix}-TCP-03`);
+        const web = lookup(prefix === 'L' ? 'B-TCP-03' : 'C-B-TCP-03');
+        for (const [row, label, advice] of [
+            [answers, 'Gateway DNS answers', 'Check the returned addresses, Private Link and DNS policy. This does not establish interception.'],
+            [timing, 'DNS resolution', 'Check the per-host DNS results. The average covers successful lookups only.'],
+            [web, 'HTTPS timing', 'Browser timing includes DNS, TCP and TLS. Check the individual endpoints.']
+        ]) {
+            if (!row || ['Skipped', 'NotRun', 'Pending'].includes(row.status)) continue;
+            const issue = ['Failed', 'Warning', 'Error'].includes(row.status);
+            if (!issue && (row === web && timing || row === answers && row.status === 'Passed')) continue;
+            observations.push({ label: `${side} · ${label}`, status: row.status, issue, advice,
+                value: row.resultValue || 'No measurement available' });
+        }
+    }
+    return observations;
 }

@@ -49,6 +49,7 @@ let isRunning = false;
 let _importedScanTimestamp = '';   // when the imported scanner data was captured
 let _importedScanTimestampRaw = ''; // original machine-readable timestamp for round trips
 let _importedMachineName = '';     // machine name from imported scanner data
+const scanOrigins = {};
 let cloudPcMode = false;           // true when user toggles Cloud PC Mode
 let hostType = null;               // 'cloudpc', 'avd', or null (determines labels)
 
@@ -821,7 +822,7 @@ async function runAllBrowserTests() {
             // Don't overwrite scanner-imported results with browser GeoIP —
             // scanner data is authoritative (has IMDS region, actual Azure IP, etc.)
             const existing = allResults.find(r => String(r.id) === String(targetId));
-            if (existing && existing._fromImport) {
+            if (existing?._fromImport && existing.source !== 'browser') {
                 // Scanner already provided this data — skip browser override
                 // but still update the UI card with scanner data
                 updateTestUI(targetId, existing);
@@ -1147,9 +1148,12 @@ async function decodeCompressedHash(raw) {
             timestamp: parsed.ts,
             machineName: parsed.mn || 'SharedLink',
             scanMode: parsed.sm || undefined,
+            scanOrigins: parsed.origins,
+            hostType: parsed.ht,
             azureRegion: parsed.ar || undefined,
             results: parsed.r.map(c => ({
                 id: c.i,
+                source: c.o,
                 pathEvidence: c.p,
                 status: STATUS_EXPAND[c.s] || c.s,
                 resultValue: c.v || '',
@@ -1258,7 +1262,7 @@ function sanitizeImportedResult(lr) {
         return truncateUnicode(s, max);
     };
 
-    let status = typeof lr.status === 'string' ? lr.status : 'Passed';
+    let status = typeof lr.status === 'string' ? lr.status : 'NotRun';
     if (!VALID_IMPORT_STATUSES.has(status)) status = 'NotRun';
 
     let duration = Number(lr.duration);
@@ -1272,13 +1276,56 @@ function sanitizeImportedResult(lr) {
         category: clampStr(lr.category, 100),
         status,
         resultValue: clampStr(lr.resultValue || lr.result, 10000),
-        detailedInfo: clampStr(lr.detailedInfo || lr.details),
+        detailedInfo: coarseLocationDetail(id, clampStr(lr.detailedInfo || lr.details)),
         pathEvidence: sanitizePathEvidence(lr.pathEvidence),
         duration,
         remediationUrl: clampStr(lr.remediationUrl, 2000),
         remediationText: clampStr(lr.remediationText, 5000),
         source: typeof lr.source === 'string' ? lr.source : ''
     };
+}
+
+function coarseLocationDetail(id, detail) {
+    if (id !== 'B-LE-01' && id !== 'C-LE-01') return detail;
+    return detail.replace(/^(Coordinates:\s*)(-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)/gim,
+        (_, label, lat, lon) => `${label}${Number(lat).toFixed(2)}, ${Number(lon).toFixed(2)}`);
+}
+
+function isHostResult(row) {
+    // Older combined exports could mark every row as cloudpc.
+    if (/^(L-|B-|\d)/.test(row.id)) return false;
+    return /^C-/.test(row.id) || row.source === 'cloudpc' || row.category?.startsWith('cloudpc');
+}
+
+function importScope(data, rows) {
+    const host = data.scanMode === 'cloudpc' || rows.some(isHostResult);
+    const client = !host || data.scanMode === 'combined' || data.scanMode === 'client' ||
+        rows.some(r => /^(L-|\d)/.test(r.id) || (r.source === 'browser' && data.scanMode !== 'cloudpc'));
+    return { host, client };
+}
+
+function rememberOrigins(data, host, client) {
+    for (const side of ['client', 'host']) {
+        if (!(side === 'client' ? client : host)) continue;
+        // An older combined export only recorded the last import's metadata.
+        const origin = data.scanOrigins?.[side] ?? (host && client ? {} : data);
+        scanOrigins[side] = {
+            machineName: truncateUnicode(String(origin.machineName || ''), 256),
+            timestamp: truncateUnicode(String(origin.scannerTimestamp || origin.timestamp || ''), 100)
+        };
+    }
+    const primary = scanOrigins.client || scanOrigins.host;
+    _importedMachineName = primary.machineName;
+    _importedScanTimestampRaw = primary.timestamp;
+    const date = new Date(primary.timestamp);
+    _importedScanTimestamp = Number.isNaN(date.getTime()) ? primary.timestamp : date.toLocaleString();
+}
+
+function reportScope() {
+    const host = allResults.some(isHostResult);
+    const client = allResults.some(r => !isHostResult(r));
+    return { scanMode: host ? (client ? 'combined' : 'cloudpc') : 'client',
+        scanOrigins: { ...scanOrigins }, hostType: host ? hostType : undefined };
 }
 
 function processImportedData(data) {
@@ -1310,18 +1357,8 @@ function processImportedData(data) {
     }).filter(Boolean);
     if (skipped.length > 0) ilog('Skipped ' + skipped.length + ' invalid result entries during import');
 
-    // Detect Cloud PC vs AVD session host. The top-level scanMode field is
-    // present on raw scanner JSON, but the dashboard's own "Export Results"
-    // file drops it — so we also infer CPC origin from the results array
-    // (presence of any C-* test or cloudpc-categorised entry). Otherwise a
-    // re-imported dashboard export would be treated as a regular client scan
-    // and the CPC's own browser-tagged B-LE-01/B-LE-02 entries (run inside
-    // the CPC) would pollute the "This Device" / "ISP" cards on the importer's
-    // laptop. Either signal is sufficient.
-    const isCloudPcImport = data.scanMode === 'cloudpc'
-        || localResults.some(r => /^C-/.test(String(r.id || '')))
-        || localResults.some(r => (r.category || '').toLowerCase() === 'cloudpc'
-            || (r.source || '').toLowerCase() === 'cloudpc');
+    if (!localResults.length) return alert('No usable results to import.');
+    const { host: isCloudPcImport, client: importsClient } = importScope(data, localResults);
     if (isCloudPcImport) {
         // Re-key any stale browser-tagged B-* entries to their C-* equivalents.
         // These were produced by the W365 page running inside the CPC's own
@@ -1331,7 +1368,7 @@ function processImportedData(data) {
         let rekeyed = 0;
         localResults = localResults.map(lr => {
             const id = String(lr.id || '');
-            const target = BROWSER_TO_CPC_ID[id];
+            const target = !importsClient && BROWSER_TO_CPC_ID[id];
             if (!target) return lr;
             // If a real C-* entry for the same logical test is also present,
             // drop the duplicate B-* one rather than overwriting.
@@ -1416,22 +1453,17 @@ function processImportedData(data) {
     // bootstrap so the map becomes visible again.
     document.documentElement.classList.remove('awaiting-scanner-import');
 
-    // Remember when the scanner data was captured
+    const replacesScanner = importsClient && localResults.some(r => /^(L-|\d)/.test(r.id));
+    const replacesBrowser = importsClient && localResults.some(r => r.id.startsWith('B-') && !isHostResult(r));
+    allResults = allResults.filter(row => {
+        const replace = isHostResult(row) ? isCloudPcImport :
+            row.id.startsWith('B-') ? replacesBrowser || (replacesScanner && row._fromImport) : replacesScanner;
+        if (replace) updateTestUI(row.id, { status: 'NotRun' });
+        return !replace;
+    });
+    const retainsClientScanner = !replacesScanner && allResults.some(r => r.source === 'local');
+    rememberOrigins(data, isCloudPcImport, importsClient && !retainsClientScanner);
     const importedTimestamp = data.scannerTimestamp || data.timestamp;
-    _importedScanTimestampRaw = '';
-    _importedScanTimestamp = '';
-    if (importedTimestamp) {
-        _importedScanTimestampRaw = truncateUnicode(String(importedTimestamp), 100);
-        const parsedTimestamp = new Date(_importedScanTimestampRaw);
-        _importedScanTimestamp = Number.isNaN(parsedTimestamp.getTime())
-            ? _importedScanTimestampRaw
-            : parsedTimestamp.toLocaleString();
-    }
-
-    // Remember machine name from imported data
-    _importedMachineName = data.machineName
-        ? truncateUnicode(String(data.machineName), 256)
-        : '';
 
     // Legacy ID mapping: older scanner builds used L-CS-* IDs for cloud tests.
     // Remap them to the current numeric IDs so they match ALL_TESTS.
@@ -1471,9 +1503,9 @@ function processImportedData(data) {
                 name: lr.name || lrId,
                 description: lr.description || '',
                 category: lr.category || mapCategoryFromId(lrId),
-                source: isCloudPcImport ? 'cloudpc' : (lr.source || 'local'),
+                source: !importsClient || isHostResult(lr) ? 'cloudpc' : lrId.startsWith('B-') ? 'browser' : 'local',
                 _fromImport: true,
-                status: lr.status || 'Passed',
+                status: lr.status,
                 resultValue: lr.resultValue || lr.result || '',
                 detailedInfo: lr.detailedInfo || lr.details || '',
                 pathEvidence: lr.pathEvidence,
@@ -1487,6 +1519,8 @@ function processImportedData(data) {
                 mapped.category = 'cloudpc';
 
             allResults.push(mapped);
+            const card = document.getElementById(`test-${lrId}`);
+            if (card) card.style.display = '';
 
             // Update UI - find matching test definition or create inline
             const testDef = ALL_TESTS.find(t => String(t.id) === lrId);
@@ -1541,8 +1575,8 @@ function processImportedData(data) {
     info.classList.remove('hidden');
     const machineName = data.machineName ? bidiIsolateHtml(String(data.machineName)) : '';
     const azureRegion = data.azureRegion ? bidiIsolateHtml(String(data.azureRegion)) : '';
-    const scanTime = importedTimestamp ? bidiIsolateHtml(_importedScanTimestamp) : '';
-    const importLabel = isCloudPcImport ? `${hostLabelShort()} scan` : 'local scan';
+    const scanTime = importedTimestamp ? bidiIsolateHtml(String(importedTimestamp)) : '';
+    const importLabel = isCloudPcImport ? (importsClient ? 'combined scan' : `${hostLabelShort()} scan`) : 'local scan';
     info.querySelector('.info-text').innerHTML =
         `<strong>Imported ${importedCount} ${importLabel} results.</strong> ` +
         (machineName ? `Machine: ${machineName}. ` : '') +
@@ -1590,7 +1624,7 @@ function processImportedData(data) {
         // local TCP/UDP probes, etc.) the moment the user merges the cloud side.
         // Only prune stale local cards when THIS import is itself a local scan
         // that legitimately supersedes the prior one.
-        if (isCloudPcImport) continue;
+        if (!replacesScanner) continue;
         if (importedIds.has(String(test.id))) continue;
         const el = document.getElementById(`test-${test.id}`);
         if (el) el.style.display = 'none';
@@ -1852,24 +1886,6 @@ async function generateExportText() {
 
     const exportResults = dedupeResultsById(allResults);
 
-    // Always fetch fresh location at export time — use shared resolver
-    const freshLoc = await fetchUserLocation();
-
-    // Update the B-LE-01 result in allResults with fresh data
-    if (freshLoc) {
-        const freshLocStr = freshLoc.source === 'browser'
-            ? `${freshLoc.city}, ${freshLoc.region}, ${freshLoc.country}`
-            : `${freshLoc.region}, ${freshLoc.country}`;
-        const freshDetail = `Public IP: ${freshLoc.ip}\nLocation: ${freshLoc.city}, ${freshLoc.region}, ${freshLoc.country}\nCoordinates: ${freshLoc.lat}, ${freshLoc.lon}\nSource: ${freshLoc.source === 'browser' ? 'Browser Geolocation' : 'GeoIP'}`;
-        const existing = allResults.find(r => r.id === 'B-LE-01');
-        if (existing) {
-            existing.resultValue = freshLocStr;
-            existing.detailedInfo = freshDetail;
-            existing.status = 'Passed';
-            updateTestUI('B-LE-01', existing);
-        }
-    }
-
     const lines = [];
     const divider = '═'.repeat(72);
     const thinDiv = '─'.repeat(72);
@@ -1896,43 +1912,8 @@ async function generateExportText() {
     }
     if (env.cacheVersion) lines.push(`  Build:      v=${env.cacheVersion}`);
 
-    // Current user location — fresh data just fetched above
-    if (freshLoc) {
-        const locLabel = freshLoc.source === 'browser'
-            ? `${freshLoc.city}, ${freshLoc.region}, ${freshLoc.country}`
-            : `${freshLoc.region}, ${freshLoc.country}`;
-        lines.push(`  Location:   ${locLabel} (${freshLoc.source === 'browser' ? 'GPS/WiFi' : 'GeoIP'})`);
-        lines.push(`  Public IP:  ${freshLoc.ip}`);
-    } else {
-        const userLocResult = allResults.find(r => r.id === 'B-LE-01' && r.status === 'Passed');
-        if (userLocResult) {
-            lines.push(`  Location:   ${userLocResult.resultValue}`);
-            const pubIp = (userLocResult.detailedInfo || '').split('\n')
-                .find(l => l.startsWith('Public IP:'));
-            if (pubIp) lines.push(`  ${pubIp}`);
-        }
-    }
-
-    // Note when scanner data was captured (may differ from current location)
-    const scannerResults = allResults.filter(r => r.source === 'local');
-    if (scannerResults.length > 0 && _importedScanTimestamp) {
-        lines.push(`  Scanner data from: ${_importedScanTimestamp}`);
-        // Warn if scanner location differs from current fresh location
-        if (freshLoc) {
-            const currentRegion = freshLoc.region.toLowerCase();
-            const test27 = scannerResults.find(r => r.id === '27');
-            if (test27 && test27.detailedInfo) {
-                const egressLine = test27.detailedInfo.split('\n')
-                    .find(l => l.trim().startsWith('Your egress location:'));
-                if (egressLine) {
-                    const scannerLoc = egressLine.replace(/.*Your egress location:\s*/i, '').trim();
-                    if (scannerLoc && !scannerLoc.toLowerCase().includes(currentRegion)) {
-                        lines.push(`  ⚠ Scanner was run from: ${scannerLoc}`);
-                        lines.push(`    Current location differs — re-run the scanner for accurate results.`);
-                    }
-                }
-            }
-        }
+    for (const [side, origin] of Object.entries(scanOrigins)) {
+        lines.push(`  ${side} scan: ${origin.machineName || 'Unknown device'} — ${origin.timestamp || 'time unknown'}`);
     }
 
     lines.push('');
@@ -1964,23 +1945,15 @@ async function generateExportText() {
     const r = id => allResults.find(x => x.id === id);
 
     // 1. User Location
-    if (freshLoc) {
-        const locLabel = freshLoc.source === 'browser'
-            ? `${freshLoc.city}, ${freshLoc.region}, ${freshLoc.country}`
-            : `${freshLoc.region}, ${freshLoc.country}`;
-        lines.push(`  User Location:     ${locLabel}  (IP: ${freshLoc.ip})`);
-    } else {
-        const loc = r('B-LE-01');
-        lines.push(`  User Location:     ${loc ? loc.resultValue : 'Unknown'}`);
-    }
+    lines.push(`  User Location:     ${r('B-LE-01')?.resultValue || 'Unknown'}`);
 
     // 2. RDP Egress Location (prefer test 27, fallback to L-TCP-09 "Your location:")
     const egress27 = r('27');
     if (egress27 && egress27.detailedInfo) {
         const eLine = egress27.detailedInfo.split('\n').find(l => l.trim().startsWith('Your egress location:'));
         const egressVal = eLine ? eLine.replace(/.*Your egress location:\s*/i, '').trim() : egress27.resultValue;
-        lines.push(`  Direct Stream Egress:        ${egressVal}`);
-        const gpsCoords = freshLoc ? { lat: Number(freshLoc.lat), lon: Number(freshLoc.lon) } : extractCoordinatesFromDetailedInfo(r('B-LE-01')?.detailedInfo);
+        lines.push(`  HTTPS probe egress:        ${egressVal}`);
+        const gpsCoords = extractCoordinatesFromDetailedInfo(r('B-LE-01')?.detailedInfo);
         const egressCoords = extractCoordinatesFromDetailedInfo(egress27.detailedInfo, ['Egress coordinates:']);
         if (gpsCoords && egressCoords) {
             const distance = haversineDistanceKm(gpsCoords.lat, gpsCoords.lon, egressCoords.lat, egressCoords.lon);
@@ -1993,12 +1966,12 @@ async function generateExportText() {
             const locLine = gw09f.detailedInfo.split('\n').find(l => l.trim().startsWith('Your egress location:') || l.trim().startsWith('Your location:'));
             if (locLine) {
                 const egressVal = locLine.replace(/.*Your egress location:\s*/i, '').replace(/.*Your location:\s*/i, '').trim();
-                lines.push(`  Direct Stream Egress:        ${egressVal}  (scanner GeoIP)`);
+                lines.push(`  HTTPS Egress:                ${egressVal}  (scanner GeoIP)`);
             } else {
-                lines.push(`  Direct Stream Egress:        (requires Local Scanner)`);
+                lines.push(`  HTTPS Egress:                (requires Local Scanner)`);
             }
         } else {
-            lines.push(`  Direct Stream Egress:        (requires Local Scanner)`);
+            lines.push(`  HTTPS Egress:                (requires Local Scanner)`);
         }
     }
 
@@ -2076,7 +2049,7 @@ async function generateExportText() {
 
     // 6. TCP (RDP) Security Report
     // Browser-native proxy detection for the text report
-    let reportHttpIp = freshLoc?.ip || '';
+    let reportHttpIp = '';
     if (!reportHttpIp) {
         const locR = r('B-LE-01');
         if (locR?.detailedInfo) {
@@ -2146,7 +2119,7 @@ async function generateExportText() {
         }
         if (tcpDns) {
             const icon = tcpDns.status === 'Passed' ? '✓' : '⚠';
-            lines.push(`    ${icon} DNS Hijacking:    ${tcpDns.resultValue}`);
+            lines.push(`    ${icon} DNS answers:    ${tcpDns.resultValue}`);
         }
         if (tcpVpn && !tcpVpn.pathEvidence) lines.push(`    Gateway routing:     ${tcpVpn.resultValue}`);
         if (reportHttpIp && reportStunIp && !r('L-UDP-07')?.pathEvidence) {
@@ -2494,6 +2467,7 @@ async function sendResultsToIT() {
         environment: collectEnvironmentSnapshot(),
         analysisSummary: buildKeyFindingsSummary(allResults).jsonObject,
         scannerTimestamp: _importedScanTimestampRaw || null,
+        ...reportScope(),
         results: exportResults.map(r => ({
             id: r.id, name: r.name, category: r.category, source: r.source,
             status: r.status, resultValue: r.resultValue || '',
@@ -2617,8 +2591,8 @@ function exportCsvReport() {
 
     const headers = ['Machine', 'Scan Date', 'Test ID', 'Test Name', 'Category', 'Source', 'Status', 'Result', 'Detail', 'Remediation'];
     const rows = exportResults.map(r => [
-        csv(machineName),
-        csv(scanDate),
+        csv(scanOrigins[isHostResult(r) ? 'host' : 'client']?.machineName || 'Unknown'),
+        csv(scanOrigins[isHostResult(r) ? 'host' : 'client']?.timestamp || (r._fromImport ? '' : scanDate)),
         csv(r.id),
         csv(r.name),
         csv(r.category),
@@ -2659,6 +2633,7 @@ function exportJsonReport() {
         environment: (typeof collectEnvironmentSnapshot === 'function') ? collectEnvironmentSnapshot() : null,
         analysisSummary: buildKeyFindingsSummary(allResults).jsonObject,
         scannerTimestamp: _importedScanTimestampRaw || null,
+        ...reportScope(),
         results: exportResults.map(r => ({
             id: r.id,
             name: r.name,
@@ -2710,6 +2685,7 @@ async function copyShareLink() {
             .map(r => {
                 const obj = {
                     i: r.id,
+                    o: r.source,
                     s: STATUS_MAP[r.status] || r.status,
                     v: r.resultValue || ''
                 };
@@ -2721,8 +2697,10 @@ async function copyShareLink() {
                 return obj;
             });
 
+        const scope = reportScope();
         const payload = {
             _f: 2,
+            sm: scope.scanMode, origins: scope.scanOrigins, ht: scope.hostType,
             ts: _importedScanTimestampRaw || new Date().toISOString(),
             r: compactResults
         };
@@ -2911,7 +2889,7 @@ function renderComparison(baselineResults, baselineMachine, baselineDate) {
     if (!panel || !gridEl) return;
 
     // Status severity rank: lower = better
-    const rank = status => ({ Passed: 0, Info: 1, Warning: 2, Failed: 3, Error: 3 }[status] ?? 4);
+    const rank = status => ({ Passed: 0, Warning: 1, Failed: 2 }[status]);
 
     const statusIcon = status => ({ Passed: '✓', Info: 'ℹ', Warning: '⚠', Failed: '✗', Error: '!', Skipped: '—' }[status] ?? '?');
 
@@ -2920,7 +2898,7 @@ function renderComparison(baselineResults, baselineMachine, baselineDate) {
     for (const r of allResults) currentById[r.id] = r;
 
     // Build comparison rows for tests that appear in both
-    let fixed = 0, regressed = 0, unchanged = 0;
+    let fixed = 0, regressed = 0, unchanged = 0, unmeasured = 0;
     const rows = [];
     const changes = [];
 
@@ -2933,14 +2911,15 @@ function renderComparison(baselineResults, baselineMachine, baselineDate) {
         const rBefore = rank(before.status);
         const rAfter  = rank(after.status);
         let change = 'unchanged';
-        if (rAfter < rBefore) { change = 'fixed'; fixed++; }
+        if (rBefore == null || rAfter == null) { change = 'unmeasured'; unmeasured++; }
+        else if (rAfter < rBefore) { change = 'fixed'; fixed++; }
         else if (rAfter > rBefore) { change = 'regressed'; regressed++; }
         else unchanged++;
         rows.push({ before, after, change });
     }
 
     // Sort: regressions first, then fixed, then unchanged
-    const order = { regressed: 0, fixed: 1, unchanged: 2 };
+    const order = { regressed: 0, fixed: 1, unmeasured: 2, unchanged: 3 };
     rows.sort((a, b) => order[a.change] - order[b.change]);
 
     // Meta line
@@ -2950,8 +2929,9 @@ function renderComparison(baselineResults, baselineMachine, baselineDate) {
     // Summary chips
     summaryEl.innerHTML = [
         changes.length ? `<span class="compare-stat unchanged">${changes.length} routing difference${changes.length === 1 ? '' : 's'}</span>` : '',
-        fixed      ? `<span class="compare-stat fixed">✓ ${fixed} Fixed</span>` : '',
+        fixed      ? `<span class="compare-stat fixed">✓ ${fixed} Improved</span>` : '',
         regressed  ? `<span class="compare-stat regressed">↑ ${regressed} Regressed</span>` : '',
+        unmeasured ? `<span class="compare-stat unchanged">${unmeasured} Not comparable</span>` : '',
         unchanged  ? `<span class="compare-stat unchanged">— ${unchanged} Unchanged</span>` : ''
     ].join('');
 
@@ -2965,10 +2945,10 @@ function renderComparison(baselineResults, baselineMachine, baselineDate) {
 
     const dataRows = rows.map(({ before, after, change }) => {
         const badgeHtml = change === 'fixed'
-            ? `<span class="compare-badge fixed">✓ Fixed</span>`
+            ? `<span class="compare-badge fixed">✓ Improved</span>`
             : change === 'regressed'
                 ? `<span class="compare-badge regressed">↑ Worse</span>`
-                : `<span class="compare-badge unchanged">—</span>`;
+                : `<span class="compare-badge unchanged">${change === 'unmeasured' ? 'Not comparable' : '—'}</span>`;
         return `<div class="compare-row row-${change}">
             <span class="compare-name">${bidiIsolateHtml(before.name)}</span>
             <span class="compare-val">${statusIcon(before.status)} ${bidiIsolateHtml(before.resultValue)}</span>
@@ -3482,12 +3462,12 @@ async function updateKeyFindings(results) {
         const sub = gpsCoords && egressCoords
             ? `Device GPS → egress ${formatDistanceKmMi(haversineDistanceKm(gpsCoords.lat, gpsCoords.lon, egressCoords.lat, egressCoords.lon))}`
             : '';
-        if (val) add('kf-info', 'Direct Stream Egress', flagImg(val) + esc(val), sub);
+        if (val) add('kf-info', 'HTTPS probe egress', flagImg(val) + esc(val), sub);
     } else if (gw09 && gw09.detailedInfo) {
         const locLine = gw09.detailedInfo.split('\n').find(l => l.trim().startsWith('Your egress location:') || l.trim().startsWith('Your location:'));
         if (locLine) {
             const val = locLine.replace(/.*Your egress location:\s*/i, '').replace(/.*Your location:\s*/i, '').trim();
-            add('kf-info', 'Direct Stream Egress', flagImg(val) + esc(val));
+            add('kf-info', 'HTTPS probe egress', flagImg(val) + esc(val));
         }
     }
 
@@ -3848,35 +3828,9 @@ async function updateKeyFindings(results) {
             `Check the certificate chain and TLS inspection policy. A failed check alone does not prove interception. See ${rdpOptLink}`);
     }
 
-    // ── 9. DNS ──
-    const dns03 = r('B-TCP-03');
-    const dnsHijack = r('L-TCP-08');
-    if (dns03 && dns03.status !== 'NotRun' && dns03.status !== 'Pending') {
-        let dnsLatMs = null;
-        // Parse the average from resultValue ("Avg 1702ms (DNS+TCP+TLS) across 3 endpoints").
-        // Do NOT fall back to scanning detailedInfo for "(\d+)ms" — that picks up the
-        // first per-endpoint timing (often the slowest one listed first), producing a
-        // Key-Findings number that disagrees with the test card's own avg.
-        if (dns03.resultValue) {
-            const m = dns03.resultValue.match(/avg\s+(\d+)\s*ms/i);
-            if (m) dnsLatMs = parseInt(m[1]);
-        }
-        const hijacked = dnsHijack && dnsHijack.status !== 'Passed' && dnsHijack.status !== 'NotRun' && dnsHijack.status !== 'Pending';
-        // B-TCP-03 measures DNS + TCP + TLS combined, so timings of 150-300ms
-        // over the public internet (e.g. a home Cloudflare connection) are
-        // completely normal. Only flag as "slow" when the test itself decided
-        // it crossed its own threshold (>500ms → Warning, >1000ms → Failed),
-        // not on a stricter Key-Findings re-threshold that contradicts the
-        // test result the user already sees.
-        if (hijacked) {
-            add('kf-error', 'DNS', 'Hijacking detected — responses being altered');
-        } else if (dns03.status === 'Passed') {
-            add('kf-pass', 'DNS', `Healthy${dnsLatMs != null ? ` · ${dnsLatMs}ms` : ''}`);
-        } else if (dnsLatMs != null && dnsLatMs > 500) {
-            add('kf-issue', 'DNS', `Slow — ${dnsLatMs}ms avg (delays connection setup)`);
-        } else {
-            add('kf-issue', 'DNS', esc(dns03.resultValue || 'Issues detected'));
-        }
+    for (const check of dnsObservations(r)) {
+        add(check.issue ? 'kf-issue' : check.status === 'Passed' ? 'kf-pass' : 'kf-info',
+            check.label, esc(check.value));
     }
 
     // ── 10. Local Network ──

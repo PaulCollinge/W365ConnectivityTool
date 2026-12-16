@@ -60,3 +60,16 @@ Subject to Google Terms of Service: https://policies.google.com/terms
 ------------------------------------------------------------------------
 Used for country flag images in the web dashboard.
 https://flagcdn.com/
+
+8. OpenStreetMap Nominatim
+------------------------------------------------------------------------
+With browser location permission, the main dashboard sends latitude and
+longitude rounded to two decimal places for a city or town lookup.
+Data © OpenStreetMap contributors, available under the ODbL.
+https://www.openstreetmap.org/copyright
+https://osmfoundation.org/wiki/Privacy_Policy
+
+9. Dashboard assets
+------------------------------------------------------------------------
+Google Fonts, Google, DuckDuckGo and Clearbit may receive requests for
+fonts or icons, including the requested provider domain for icon lookups.

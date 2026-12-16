@@ -114,7 +114,13 @@ gh attestation verify W365LocalScanner.exe --repo PaulCollinge/W365ConnectivityT
 - Dashboard history keeps at most 10 diagnostic metric summaries in local storage with no time-based expiry; users can clear it
 - Exports, sharing, email drafts, and Copilot analysis are user-initiated. A copied share link embeds compact diagnostics in a `#zresults=` fragment; anyone with the link can read them, but browsers do not send the fragment to the host/CDN/proxy
 - Full source code is in this repo
-- Your public IP address is sent to third-party GeoIP providers (ipinfo.io, ipapi.co, ipwho.is, geojs.io, freeipapi.com) and a reverse-geocoder (Nominatim) to estimate approximate location for network-path analysis — see [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES)
+- Public IP lookups use third-party GeoIP providers. With browser location permission, the main dashboard sends device coordinates rounded to two decimal places to OpenStreetMap Nominatim for a town or city lookup. This reduces precision but does not anonymise location. Decline permission to use IP-based estimates instead. See [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
+
+### Reading and comparing reports
+
+Import client and host results in either order. A new scanner snapshot replaces previous scanner measurements for that side. Combined JSON and share links preserve separate scan origins where known. Older combined reports may not identify both machines. Text export uses the recorded location, not the location of the person reviewing the report.
+
+Only measured Passed, Warning and Failed results count towards before/after improvements or regressions. Missing or informational results are not comparable. Probe geography is informational: HTTPS egress, discovered Gateway and DNS-resolved TURN locations do not establish the active session path. DNS timing averages only successful lookups; a partial failure is at least a warning. A browser speed test with no usable Cloudflare response reports unavailable bandwidth, not a slow connection.
 - Microsoft [Privacy Statement](https://privacy.microsoft.com/privacystatement)
 
 ## Project Structure

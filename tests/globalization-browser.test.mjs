@@ -113,8 +113,10 @@ async function loadProductionHelpers(url) {
     };
 }
 
-async function createShareUrl(url, results = sample.results) {
-    const { shareLinkCode } = await loadProductionHelpers(url);
+async function createShareUrl(url, results = sample.results, scanOrigins = {}) {
+    const { shareLinkCode, source } = await loadProductionHelpers(url);
+    const scope = source.includes('function reportScope()')
+        ? section(source, 'function isHostResult', 'function processImportedData') : '';
     let copiedUrl = '';
     const button = {
         innerHTML: 'Copy Share Link',
@@ -123,6 +125,7 @@ async function createShareUrl(url, results = sample.results) {
     };
     const context = vm.createContext({
         allResults: results,
+        scanOrigins, hostType: 'avd',
         _importedScanTimestampRaw: sample.timestamp,
         _importedMachineName: sample.machineName,
         btoa,
@@ -146,7 +149,7 @@ async function createShareUrl(url, results = sample.results) {
         }
     });
 
-    vm.runInContext(`${shareLinkCode}\nthis.copyShareLink = copyShareLink;`, context);
+    vm.runInContext(`${scope}\n${shareLinkCode}\nthis.copyShareLink = copyShareLink;`, context);
     await context.copyShareLink();
     return copiedUrl;
 }
@@ -177,11 +180,11 @@ async function deflateRawBase64Url(value) {
 
 test('standard and hybrid globalization helpers stay synchronized', async () => {
     const [standard, hybrid] = await Promise.all(appUrls.map(loadProductionHelpers));
-    // Only the main scanner has per-transport evidence in the compact schema.
-    assert.equal(standard.decoderCode.replace(/^ +pathEvidence: c\.p,\r?\n/m, ''), hybrid.decoderCode);
+    // Main also records source, per-side metadata and per-transport evidence.
+    assert.equal(standard.decoderCode.replace(/^ +(?:pathEvidence: c\.p|source: c\.o|scanOrigins: parsed\.origins|hostType: parsed\.ht),\r?\n/gm, ''), hybrid.decoderCode);
     assert.equal(standard.truncationCode, hybrid.truncationCode);
     assert.equal(standard.filenameCode, hybrid.filenameCode);
-    assert.equal(standard.shareLinkCode.replace(/^ +if \(r\.pathEvidence\) obj\.p = .*;\r?\n/m, ''), hybrid.shareLinkCode);
+    assert.equal(standard.shareLinkCode.replace(/^ +(?:if \(r\.pathEvidence\) obj\.p = .*;|o: r.source,|const scope = reportScope\(\);|sm: scope.scanMode, origins: scope.scanOrigins, ht: scope.hostType,)\r?\n/gm, ''), hybrid.shareLinkCode);
 });
 
 test('main: same-status scans expose adapter, proxy, endpoint, latency and provider differences', async () => {
@@ -209,6 +212,20 @@ test('main: same-status scans expose adapter, proxy, endpoint, latency and provi
     const evidenceChanges = context.routingChanges(a, { ...a, pathEvidence: changed });
     for (const value of ['403', 'IPv6', 'GSA', 'Example CA', '::1', 'Direct'])
         assert.ok(evidenceChanges.some(change => change.to.includes(value)), value);
+});
+
+test('combined links retain separate client and host origins and browser results', async () => {
+    const helpers = await loadProductionHelpers(appUrls[0]);
+    const origins = { client: { machineName: 'device' }, host: { machineName: 'host' } };
+    const results = ['B-LE-01', 'C-LE-01'].map((id, i) => ({
+        id, source: i ? 'cloudpc' : 'browser', status: 'Passed'
+    }));
+    const link = new URL(await createShareUrl(appUrls[0], results, origins));
+    const decoded = await helpers.decodeCompressedHash(link.hash.slice('#zresults='.length));
+    assert.equal(decoded.scanMode, 'combined');
+    assert.equal(decoded.hostType, 'avd');
+    assert.deepEqual(JSON.parse(JSON.stringify(decoded.scanOrigins)), origins);
+    assert.deepEqual(Array.from(decoded.results, r => r.source), ['browser', 'cloudpc']);
 });
 
 test('main share link preserves routing verdicts without embedding raw socket objects', async () => {

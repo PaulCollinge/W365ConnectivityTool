@@ -8,6 +8,35 @@ namespace W365LocalScanner.Tests;
 [TestClass]
 public sealed class RdpPathTests
 {
+    [TestMethod]
+    public void DnsTimingCannotHidePartialFailures()
+    {
+        Assert.AreEqual("Warning", Program.DnsTimingStatus(1, 5, 10));
+        Assert.AreEqual("Failed", Program.DnsTimingStatus(4, 5, 1001));
+        Assert.AreEqual("Passed", Program.DnsTimingStatus(5, 5, 500));
+    }
+
+    [TestMethod]
+    public void DnsAnswersDistinguishPrivateAndUnassessedFromUnusable()
+    {
+        foreach (var address in new[] { "127.0.0.1", "::1", "fe80::1", "169.254.1.2", "0.0.0.0" })
+            Assert.AreEqual("Failed", Program.AssessDnsAnswer(IPAddress.Parse(address), true).Status);
+        foreach (var address in new[] { "10.0.0.1", "fd00::1", "2001:db8::1" })
+            Assert.AreEqual("Info", Program.AssessDnsAnswer(IPAddress.Parse(address), true).Status);
+        Assert.AreEqual("Warning", Program.AssessDnsAnswer(IPAddress.Parse("40.1.2.3"), true).Status);
+        Assert.AreEqual("Passed", Program.AssessDnsAnswer(IPAddress.Parse("40.64.144.2"), true).Status);
+    }
+
+    [TestMethod]
+    public void MissingLocationsDoNotImplyNearestRelay()
+    {
+        var summary = Program.ProbeLocations(5000, null, 20);
+        StringAssert.Contains(summary, "5000 km");
+        StringAssert.Contains(summary, "20 ms");
+        StringAssert.Contains(summary, "TURN (DNS) unknown");
+        StringAssert.Contains(Program.ProbeLocations(null, 100, null), "Gateway unknown");
+    }
+
     static PathEvidence Gateway() => new()
     {
         Host = "gateway", Endpoint = "40.64.144.1", RttMs = 10, Route = "Physical",

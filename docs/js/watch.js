@@ -27,7 +27,7 @@
         { id: 'rtt',   t: 'Gateway RTT',      s: 'rdgateway · TCP 443',   unit: 'ms', key: 'gatewayRttMs', warn: 120, bad: 250, evTracks: ['gatewayRtt'], fmt: v => Math.round(v) },
         { id: 'jit',   t: 'Jitter',           s: 'TURN relay · variance', unit: 'ms', key: 'jitterMs',     warn: 30,  bad: 50,  evTracks: ['jitter'],     fmt: v => Math.round(v) },
         { id: 'loss',  t: 'UDP loss',         s: 'TURN relay · 3478',     unit: '%',  key: 'lossPct',      warn: 2,   bad: 5,   evTracks: ['loss'],       fmt: v => (v != null ? v.toFixed(1) : '—') },
-        { id: 'dns',   t: 'DNS resolve',      s: 'OS resolver',           unit: 'ms', key: 'dnsMs',        warn: 300, bad: 800, evTracks: ['dns'],        fmt: v => Math.round(v) },
+        { id: 'dns',   t: 'DNS resolve',      s: 'OS resolver',           unit: 'ms', key: 'dnsMs',        warn: 300, bad: 800, evTracks: ['dns', 'dnsUnavailable'], fmt: v => Math.round(v) },
         { id: 'route', t: 'Route-table hash', s: 'W365 prefixes · LPM',   unit: '',   key: 'routeHash',    isRoute: true,  evTracks: ['route'] },
         { id: 'egr',   t: 'Egress IP',        s: 'public reflexive',      unit: '',   key: 'egressIp',     isEgress: true, evTracks: ['egress'] },
     ];
@@ -562,7 +562,7 @@
     function trackLabel(track) {
         const map = {
             route: 'W365 route change', gatewayRtt: 'Gateway RTT', jitter: 'UDP jitter',
-            loss: 'UDP packet loss', dns: 'DNS resolution', egress: 'Egress IP',
+            loss: 'UDP packet loss', dns: 'DNS resolution', dnsUnavailable: 'DNS lookup or probe address unavailable', egress: 'Egress IP',
             vpnAdapter: 'VPN/tunnel adapter', defaultGateway: 'Default gateway',
             dnsServer: 'DNS servers', adapters: 'Active adapters', sockets: 'TCP sockets and probe routes',
             session: 'Windows session event', agents: 'Network software'

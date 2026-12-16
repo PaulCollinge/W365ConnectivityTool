@@ -207,11 +207,11 @@
                     <path d="M8 1.5l5.5 2v4.25c0 3.4-2.3 6.25-5.5 6.75-3.2-.5-5.5-3.35-5.5-6.75V3.5L8 1.5z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/>
                     <path d="M5.75 8L7.25 9.5 10.5 6.25" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
                 </svg>
-                <span class="privacy-summary-text"><strong>Your data stays with you.</strong> All tests run locally in your browser &mdash; results are not uploaded or collected anywhere.</span>
+                <span class="privacy-summary-text"><strong>Results are processed locally.</strong> If you allow browser location, we send coordinates rounded to two decimal places to OpenStreetMap Nominatim to look up your town or city.</span>
                 <span class="privacy-toggle-hint" aria-hidden="true">Details</span>
             </summary>
             <div class="privacy-notice-body">
-                The only outbound traffic from this page is the probes themselves &mdash; requests to the Microsoft and public endpoints being measured (e.g. Microsoft 365, DNS-over-HTTPS, GeoIP lookups) so the diagnostic can assess real connectivity. Test results stay in your browser. Exports (Text / JSON / CSV / Email to IT / Copy Share Link) are produced on-device and only leave your machine if <em>you</em> share them.
+                You can decline location and still run the tests using approximate IP-based location. Diagnostic requests, public IP lookups, fonts, flags and provider icons contact external services. See the <a href="https://github.com/PaulCollinge/W365ConnectivityTool/blob/main/THIRD-PARTY-NOTICES" target="_blank" rel="noopener">service list</a>. Review exports and share links before sending them: they can contain locations, IP addresses and device names.
             </div>
         </details>
 
@@ -768,7 +768,7 @@
                 </div>
                 <div class="security-badge pending" id="sec-dns-badge">
                     <span id="sec-dns-badge-icon">&middot;</span>
-                    <span id="sec-dns-badge-text">DNS Hijacking</span>
+                    <span id="sec-dns-badge-text">Gateway DNS answers</span>
                 </div>
                 <div class="security-badge pending" id="sec-proxy-badge">
                     <span id="sec-proxy-badge-icon">&middot;</span>
@@ -1019,7 +1019,7 @@
                 <span class="footer-sep">·</span>
                 <a href="https://forms.cloud.microsoft/Pages/ResponsePage.aspx?id=v4j5cvGGr0GRqy180BHbR_4Hfn4E7x5MrD4K8pxyk8ZUMjY4RkJBUVA2WFBYU0w5S1lOWUM1Mlc4Ui4u" target="_blank" rel="noopener">Send Feedback</a>
                 <span class="footer-sep">·</span>
-                <span class="footer-build" title="Static dashboard build">Build v109</span>
+                <span class="footer-build" title="Static dashboard build">Build v110</span>
             </div>
         </div>
     </footer>
@@ -1078,11 +1078,11 @@
     })();
     </script>
     <script src="js/config.js?v=308"></script>
-    <script src="js/browser-tests.js?v=320"></script>
+    <script src="js/browser-tests.js?v=321"></script>
     <script src="js/ui.js?v=308"></script>
-    <script src="js/map.js?v=320"></script>
-    <script src="js/ai-analysis.js?v=313"></script>
-    <script src="js/app.js?v=323"></script>
-    <script src="js/watch.js?v=309"></script>
+    <script src="js/map.js?v=321"></script>
+    <script src="js/ai-analysis.js?v=314"></script>
+    <script src="js/app.js?v=324"></script>
+    <script src="js/watch.js?v=310"></script>
 </body>
 </html>

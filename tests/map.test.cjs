@@ -386,10 +386,12 @@ for (const dashboard of ['', 'hybrid']) {
             'C-TCP-08': { status: 'Failed', resultValue: 'Host DNS hijacked' }
         };
         map.updateSecurity(results);
-        assert.match(map.element('sec-dns-badge-text').textContent, /DNS Hijacking Detected \(Cloud PC \/ Host\)/);
+        assert.equal(map.element('sec-dns-badge-text').textContent,
+            `${name === 'main' ? 'Review DNS answers' : 'DNS Hijacking Detected'} (Cloud PC / Host)`);
         assert.match(map.element('sec-dns-badge').className, /fail/);
         map.setCpcMode(true);
         map.updateSecurity({ ...results, 'C-TCP-08': { status: 'Passed' }, 'L-TCP-08': { status: 'Failed' } });
-        assert.equal(map.element('sec-dns-badge-text').textContent, 'No DNS Hijacking (Cloud PC / Host)');
+        assert.equal(map.element('sec-dns-badge-text').textContent,
+            `${name === 'main' ? 'DNS answers checked' : 'No DNS Hijacking'} (Cloud PC / Host)`);
     });
 }

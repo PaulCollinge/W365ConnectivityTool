@@ -125,7 +125,7 @@ partial class Program
         }
 
         Console.WriteLine($"  Warning: Azure Service Tags could not be loaded ({refreshError?.Message ?? "unknown error"}).");
-        Console.WriteLine("  Falling back to built-in W365/AVD range tables; region and DNS-hijack verdicts may be less current.");
+        Console.WriteLine("  Falling back to built-in W365/AVD range tables; region and DNS checks may be less current.");
         Console.WriteLine();
     }
 
@@ -1091,6 +1091,7 @@ partial class Program
             foreach (var line in lines)
             {
                 var trimmed = line.Trim();
+                if (trimmed.Contains("TURN Relay")) break;
                 if (trimmed.StartsWith("Your egress location:"))
                     userLocation = trimmed.Replace("Your egress location:", "").Trim();
                 else if (trimmed.StartsWith("Location:") && gwLocation == null && !trimmed.Contains("TURN"))
@@ -1114,11 +1115,11 @@ partial class Program
         }
 
         if (userLocation != null)
-            Console.WriteLine($"  Direct Stream egress:  {userLocation}");
+            Console.WriteLine($"  HTTPS probe egress:    {userLocation}");
         if (gwLocation != null)
             Console.WriteLine($"  Direct Stream Gateway: {gwLocation} ({gwDistance ?? "distance unknown"})");
         if (turnLocation != null)
-            Console.WriteLine($"  TURN Relay:            {turnLocation} ({turnDistance ?? "distance unknown"})");
+            Console.WriteLine($"  TURN address (DNS):    {turnLocation} ({turnDistance ?? "distance unknown"})");
 
         if (userLocation == null && includeCloud)
             Console.WriteLine("  Location:          Could not determine (geo-IP unavailable)");
@@ -1141,9 +1142,9 @@ partial class Program
                 Console.ForegroundColor = ConsoleColor.Yellow;
                 Console.WriteLine("  \u26A0 Location pairing may not be optimal:");
                 if (gwConcern)
-                    Console.WriteLine($"    Gateway in {gwLocation} — AFD steered you to a non-local gateway (nearest region(s) likely at capacity at connect time; service-side, usually transient)");
+                    Console.WriteLine($"    Gateway in {gwLocation}. Compare measured latency and routing evidence.");
                 if (turnConcern)
-                    Console.WriteLine($"    TURN relay (DNS) in {turnLocation} — indicates non-local DNS resolvers (does not affect session — TURN is assigned by gateway via CRLB)");
+                    Console.WriteLine($"    TURN address (DNS) in {turnLocation}. The session may use another relay.");
                 Console.ResetColor();
             }
             else
@@ -1514,7 +1515,7 @@ partial class Program
             new("L-TCP-03", "DNS Resolution Performance", "Measures pure DNS resolution time for key W365 endpoints", "tcp", RunDnsPerformance),
             new("L-TCP-04", "Gateway & Service Connectivity", "Tests AFD gateway discovery, Direct Stream gateway reachability, RDWeb feed, and authentication endpoints", "tcp", RunGatewayConnectivity),
             new("L-TCP-05", "DNS CNAME Chain Analysis", "Traces DNS CNAME chain for gateway", "tcp", RunDnsCnameChain),
-            new("L-TCP-08", "DNS Hijacking Check", "Verifies gateway DNS resolves to legitimate Microsoft IPs", "tcp", RunDnsHijackingCheck),
+            new("L-TCP-08", "Gateway DNS answers", "Checks for unexpected DNS answers", "tcp", RunDnsAnswerCheck),
             new("L-TCP-09", "Gateway Used", "Shows which gateway edge node and IP are being used", "tcp", RunGatewayUsed),
             new("L-TCP-06", "TLS Inspection Detection", "Validates TLS certificate chain", "tcp", RunTlsInspection),
             new("L-TCP-07", "Proxy / VPN / SWG Detection", "Detects proxy, VPN, SWG", "tcp", RunProxyVpnDetection),
@@ -1539,7 +1540,7 @@ partial class Program
             new("24", "VPN Connection Performance", "Detects VPN impact", "cloud", RunCloudVpnPerformance),
             new("25", "Direct Stream TLS Inspection", "Checks for TLS interception on Direct Stream gateway", "cloud", RunCloudTlsInspection),
             new("26", "Direct Stream Traffic Routing", "Validates VPN/SWG bypass for Direct Stream endpoints", "cloud", RunCloudTrafficRouting),
-            new("27", "Direct Stream Local Egress", "Checks traffic egresses locally to nearest gateway", "cloud", RunCloudLocalEgress),
+            new("27", "Gateway and TURN probe locations", "Compares probe locations with estimated HTTPS egress", "cloud", RunCloudLocalEgress),
         };
 
         // Microsoft-internal self-host endpoint probe. Added AUTOMATICALLY only when
@@ -1568,7 +1569,7 @@ partial class Program
             new("C-TCP-05", "DNS CNAME Chain (Cloud PC)", "Validates DNS chain from Cloud PC", "cloudpc-tcp", RunCpcDnsCnameChain),
             new("C-TCP-06", "TLS Inspection (Cloud PC)", "Checks for TLS interception on Cloud PC", "cloudpc-tcp", RunCpcTlsInspection),
             new("C-TCP-07", "Proxy / VPN / SWG (Cloud PC)", "Detects proxy, VPN, SWG on Cloud PC", "cloudpc-tcp", RunCpcProxyVpnDetection),
-            new("C-TCP-08", "DNS Hijacking (Cloud PC)", "Verifies gateway DNS resolves to Microsoft IPs from Cloud PC", "cloudpc-tcp", RunCpcDnsHijackingCheck),
+            new("C-TCP-08", "Gateway DNS answers (Cloud PC)", "Checks for unexpected DNS answers on the host", "cloudpc-tcp", RunCpcDnsAnswerCheck),
             new("C-TCP-09", "Gateway Used (Cloud PC)", "Shows gateway endpoint reached from Cloud PC", "cloudpc-tcp", RunCpcGatewayUsed),
             new("C-NET-03", "Host session observations", "Recent transport and connection events on this host", "cloudpc-tcp", RunTransportProtocol),
 
@@ -4292,6 +4293,10 @@ partial class Program
         return result;
     }
 
+    internal static string DnsTimingStatus(int resolved, int total, long averageMs) =>
+        resolved == 0 || averageMs > 1000 ? "Failed" :
+        resolved < total || averageMs > 500 ? "Warning" : "Passed";
+
     static async Task<TestResult> RunDnsPerformance()
     {
         var result = new TestResult { Id = "L-TCP-03", Name = "DNS Resolution Performance", Category = "tcp" };
@@ -4320,6 +4325,11 @@ partial class Program
                 {
                     var addrs = await Dns.GetHostAddressesAsync(host);
                     sw.Stop();
+                    if (addrs.Length == 0)
+                    {
+                        sb.AppendLine($"     ERR  {host} — no addresses returned");
+                        continue;
+                    }
                     var ms = sw.ElapsedMilliseconds;
                     timings.Add(ms);
                     var firstIp = addrs.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)?.ToString() ?? "no IPv4";
@@ -4351,7 +4361,7 @@ partial class Program
 
             result.ResultValue = $"Avg {avg}ms DNS ({timings.Count}/{hosts.Length} resolved)";
             result.DetailedInfo = sb.ToString().Trim();
-            result.Status = avg > 1000 ? "Failed" : avg > 500 ? "Warning" : "Passed";
+            result.Status = DnsTimingStatus(timings.Count, hosts.Length, avg);
 
             if (result.Status != "Passed")
                 result.RemediationUrl = "https://learn.microsoft.com/windows-365/enterprise/requirements-network#dns-requirements";
@@ -5516,7 +5526,7 @@ partial class Program
                 var friendlyName = GetAzureRegionFriendlyName(azureRegion);
                 var label = friendlyName != null ? $"{friendlyName} ({azureRegion})" : azureRegion;
                 result.ResultValue = $"TURN relay (DNS): {label} ({ip})";
-                result.DetailedInfo = $"Host: {host}\nIP: {ip}\nAzure Region: {label}\nSource: Azure Service Tags (subnet mapping)\n\nNote: This is the TURN relay returned by client DNS (Azure Traffic Manager). The actual session TURN relay is assigned by the Direct Stream gateway via CRLB anycast routing, which selects the nearest relay based on network proximity — not DNS. A mismatch between this location and your region indicates non-local DNS resolvers but does not affect session quality.";
+                result.DetailedInfo = $"Host: {host}\nIP: {ip}\nAzure Region: {label}\nSource: Azure Service Tags (subnet mapping)\n\nThis address came from DNS. It does not identify the relay selected by an active session.";
                 result.Status = "Passed";
             }
             else
@@ -7436,15 +7446,21 @@ partial class Program
 
     // ── Test 27: RDP Local Egress Validation ──
     // Per https://learn.microsoft.com/windows-365/enterprise/optimization-of-rdp
-    // Traffic should egress locally to reach the nearest gateway/TURN relay.
+    internal static string ProbeLocations(double? gatewayKm, double? turnKm, double? gatewayMs)
+    {
+        static string Distance(double? km) => km.HasValue ? FormatDistance(km.Value) : "unknown";
+        string latency = gatewayMs.HasValue ? $"{gatewayMs:F0} ms" : "unavailable";
+        return $"From HTTPS egress: Gateway {Distance(gatewayKm)} (TCP RTT {latency}); TURN (DNS) {Distance(turnKm)}";
+    }
     // Backhauling through a corporate network or distant proxy adds latency.
     static async Task<TestResult> RunCloudLocalEgress()
     {
-        var result = new TestResult { Id = "27", Name = "Direct Stream Local Egress", Category = "cloud" };
+        var result = new TestResult { Id = "27", Name = "Gateway and TURN probe locations", Category = "cloud" };
         try
         {
             var sb = new StringBuilder();
-            sb.AppendLine("Validates that Direct Stream traffic egresses locally to the nearest W365 gateway.");
+            double? gatewayKm = null, turnKm = null, gatewayMs = null;
+            sb.AppendLine("Estimated distances from the HTTPS probe exit. They do not establish session routing or which TURN relay was used.");
             sb.AppendLine("Per Microsoft: \"Local breakout to the internet as close as possible to the");
             sb.AppendLine("user prevents traffic from backhauling through corporate networks, VPNs, SWGs.\"");
             sb.AppendLine();
@@ -7517,30 +7533,9 @@ partial class Program
                         if (parts?.Length == 2 && double.TryParse(parts[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var gwLat) && double.TryParse(parts[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var gwLon))
                         {
                             var distKm = HaversineDistance(userLat, userLon, gwLat, gwLon);
+                            gatewayKm = distKm;
                             sb.AppendLine($"Gateway coordinates: {gwLat:F4}, {gwLon:F4}");
                             sb.AppendLine($"Distance from egress: {FormatDistance(distKm)}");
-
-                            // The RD gateway is chosen by Azure Front Door from live GLOBAL
-                            // gateway load/latency, keyed off the client's egress — it is NOT
-                            // a function of the user's VPN/routing (that shows up as egress far
-                            // from the device) nor the Cloud PC region. A non-local gateway
-                            // therefore points at the service side: the nearest region(s) were
-                            // most likely at capacity / shedding load at connect time.
-                            bool gwCrossCountry = !string.IsNullOrWhiteSpace(gwCountry)
-                                && !string.IsNullOrWhiteSpace(userCountry)
-                                && !gwCountry.Equals(userCountry, StringComparison.OrdinalIgnoreCase);
-                            if (distKm > 1500 || (gwCrossCountry && distKm > 1000))
-                            {
-                                sb.AppendLine($"⚠ AFD selected a gateway {FormatDistance(distKm)} from your egress" +
-                                    (gwCrossCountry ? $" (gateway in {gwCountry}, egress in {userCountry})." : "."));
-                                sb.AppendLine("  AFD picks the optimal gateway from live global load/latency; a non-local");
-                                sb.AppendLine("  choice usually means your nearest region(s) were at capacity at connect time.");
-                                sb.AppendLine("  Service-side and typically transient — re-running later may pick a closer gateway.");
-                            }
-                            else
-                            {
-                                sb.AppendLine("✓ AFD selected a gateway near your egress location.");
-                            }
                         }
                     }
                 }
@@ -7566,6 +7561,7 @@ partial class Program
                 if (rtts.Count > 0)
                 {
                     var avgRtt = rtts.Average();
+                    gatewayMs = avgRtt;
                     sb.AppendLine($"Gateway latency: {avgRtt:F0}ms avg (min {rtts.Min():F0}ms, max {rtts.Max():F0}ms)");
                     if (avgRtt > 100)
                         // High RTT alone is NOT a non-local-egress signal. Constrained access
@@ -7612,10 +7608,7 @@ partial class Program
                                 sb.AppendLine($"TURN coordinates: {tLat:F4}, {tLon:F4}");
                                 sb.AppendLine($"Distance from egress: {FormatDistance(distKm)}");
 
-                                if (distKm > 1500)
-                                    sb.AppendLine("ℹ DNS-resolved TURN relay is far — indicates non-local DNS resolvers. The actual session TURN relay is assigned by the Direct Stream gateway via CRLB anycast and is not affected.");
-                                else
-                                    sb.AppendLine("✓ DNS-resolved TURN relay is near your location.");
+                                turnKm = distKm;
                             }
                         }
                     }
@@ -7628,32 +7621,8 @@ partial class Program
             }
             catch (Exception ex) { sb.AppendLine($"TURN check failed: {ex.Message}"); }
 
-            // Determine overall result. Egress locality is judged ONLY from
-            // geographic proximity (gateway distance > 1500 km from egress);
-            // latency is reported in the body but does not flip the verdict —
-            // a constrained access link (train/mobile/satellite Wi-Fi) can
-            // produce 100ms+ RTT against a gateway 0 km away.
-            var text = sb.ToString();
-            if (text.Contains("⚠ Gateway is far"))
-            {
-                result.Status = "Warning";
-                result.ResultValue = "Traffic may not be egressing locally";
-                result.RemediationText = "Direct Stream gateway traffic appears to be backhauling through a remote network. " +
-                    "Ensure local internet breakout for 40.64.144.0/20 (TCP/443). " +
-                    "The TURN relay (51.5.0.0/16, UDP/3478) is assigned by the gateway via CRLB anycast and is not affected by client DNS or egress location.";
-                result.RemediationUrl = "https://learn.microsoft.com/windows-365/enterprise/optimization-of-rdp#3-local-network-egress";
-            }
-            else if (gw == null)
-            {
-                result.Status = "Warning";
-                result.ResultValue = "Could not validate egress path";
-            }
-            else
-            {
-                result.Status = "Passed";
-                result.ResultValue = "Traffic egresses locally — nearest gateway/relay in use";
-            }
-
+            result.Status = "Info";
+            result.ResultValue = ProbeLocations(gatewayKm, turnKm, gatewayMs);
             result.DetailedInfo = sb.ToString().Trim();
         }
         catch (Exception ex) { result.Status = "Error"; result.ResultValue = ex.Message; }
@@ -7830,9 +7799,25 @@ partial class Program
         return null;
     }
 
-    static async Task<TestResult> RunDnsHijackingCheck()
+    internal static (string Status, string Detail) AssessDnsAnswer(IPAddress ip, bool gateway)
     {
-        var result = new TestResult { Id = "L-TCP-08", Name = "DNS Hijacking Check", Category = "tcp" };
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) ||
+            ip.IsIPv6LinkLocal || ip.GetAddressBytes() is [169, 254, _, _])
+            return ("Failed", "Loopback, unspecified or link-local destination. Check DNS and local filtering policy.");
+        if (IsPrivateIp(ip) || ip.IsIPv6UniqueLocal)
+            return ("Info", "Private or shared address. Check Private Link and internal DNS configuration.");
+        if (!gateway) return ("Passed", "Web endpoint resolved; ownership not assessed.");
+        if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+            return ("Info", "IPv6 address; service range not assessed.");
+        if (InRange(ip, false) || LookupWvdRegionFromServiceTags(ip) != null)
+            return ("Passed", "Address in a recognised Gateway or WVD service range.");
+        return ("Warning", "Outside known Gateway ranges. Check service tags and DNS policy.");
+    }
+
+    static async Task<TestResult> RunDnsAnswerCheck()
+    {
+        var result = new TestResult { Id = "L-TCP-08", Name = "Gateway DNS answers", Category = "tcp" };
         try
         {
             // Build dynamic endpoint list: rdweb + discovered RDP gateway
@@ -7847,154 +7832,32 @@ partial class Program
             else
                 sb.AppendLine("⚠ Could not discover Direct Stream gateway from AFD — checking rdweb only\n");
 
-            int passed = 0;
-            var issues = new List<string>();
-
-            // Known Microsoft/Azure public IP first-octet ranges
-            var knownAzureFirstOctets = new HashSet<byte> { 13, 20, 40, 51, 52, 65, 104, 131, 132, 134, 137, 138, 157, 168, 191, 204 };
-
+            var observations = new List<(string Status, string Detail)>();
+            if (string.IsNullOrEmpty(gwHost))
+                observations.Add(("Info", "Gateway discovery unavailable; only the web endpoint was checked."));
             foreach (var host in endpoints)
             {
-                sb.AppendLine($"  {host}");
-
-                IPAddress[] ips;
                 try
                 {
-                    ips = await Dns.GetHostAddressesAsync(host);
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                    var addresses = await Dns.GetHostAddressesAsync(host, timeout.Token);
+                    if (addresses.Length == 0) observations.Add(("Warning", $"{host}: no addresses returned."));
+                    foreach (var ip in addresses)
+                    {
+                        var answer = AssessDnsAnswer(ip, host == gwHost);
+                        observations.Add((answer.Status, $"{host} → {ip}: {answer.Detail}"));
+                    }
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is SocketException or OperationCanceledException)
                 {
-                    sb.AppendLine($"    ✗ DNS resolution failed: {ex.Message}");
-                    issues.Add($"{host}: DNS resolution failed");
-                    sb.AppendLine();
-                    continue;
+                    observations.Add(("Warning", $"{host}: DNS lookup failed: {ex.Message}"));
                 }
-
-                // Check CNAME chain for AFD/PrivateLink indicators
-                bool cnameHasAfd = false;
-                bool cnameHasPrivateLink = false;
-                try
-                {
-                    // Walk CNAME chain using .NET DNS (avoids spawning nslookup)
-                    var current = host;
-                    var cnamesSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { current };
-                    for (int hop = 0; hop < 10; hop++)
-                    {
-                        var entry = await Dns.GetHostEntryAsync(current);
-                        if (!string.IsNullOrEmpty(entry.HostName) &&
-                            !entry.HostName.Equals(current, StringComparison.OrdinalIgnoreCase) &&
-                            !cnamesSeen.Contains(entry.HostName))
-                        {
-                            var cname = entry.HostName.TrimEnd('.');
-                            cnamesSeen.Add(cname);
-                            if (cname.Contains("afd", StringComparison.OrdinalIgnoreCase) ||
-                                cname.Contains("azurefd", StringComparison.OrdinalIgnoreCase))
-                                cnameHasAfd = true;
-                            if (cname.Contains("privatelink", StringComparison.OrdinalIgnoreCase) &&
-                                !cname.Contains("privatelink-global", StringComparison.OrdinalIgnoreCase))
-                                cnameHasPrivateLink = true;
-                            current = cname;
-                        }
-                        else break;
-                    }
-                }
-                catch { /* DNS walk failed, rely on other checks */ }
-
-                // TLS cert validation as secondary check
-                bool validCert = false;
-                try
-                {
-                    using var tcp = new TcpClient();
-                    using var cts = new CancellationTokenSource(5000);
-                    await tcp.ConnectAsync(host, 443, cts.Token);
-                    using var ssl = new SslStream(tcp.GetStream(), false, (_, cert, _, errors) =>
-                    {
-                        if (cert is X509Certificate2 x509)
-                        {
-                            var issuer = x509.Issuer;
-                            validCert = issuer.Contains("Microsoft", StringComparison.OrdinalIgnoreCase) ||
-                                       issuer.Contains("DigiCert", StringComparison.OrdinalIgnoreCase);
-                        }
-                        return true;
-                    });
-                    await ssl.AuthenticateAsClientAsync(host);
-                }
-                catch { /* TLS check failed, rely on other signals */ }
-
-                foreach (var ip in ips)
-                {
-                    bool isLoopback = IPAddress.IsLoopback(ip);
-                    bool isLinkLocal = ip.ToString().StartsWith("169.254.");
-                    bool isPrivate = IsPrivateIp(ip);
-                    var bytes = ip.GetAddressBytes();
-                    bool isKnownAzureRange = bytes.Length == 4 && knownAzureFirstOctets.Contains(bytes[0]);
-
-                    // Reverse DNS
-                    string rdns = "";
-                    try
-                    {
-                        var entry = await Dns.GetHostEntryAsync(ip);
-                        rdns = entry.HostName;
-                    }
-                    catch { rdns = "(no reverse DNS)"; }
-
-                    bool isMicrosoft = rdns.Contains("microsoft", StringComparison.OrdinalIgnoreCase) ||
-                                      rdns.Contains("msedge", StringComparison.OrdinalIgnoreCase) ||
-                                      rdns.Contains("azure", StringComparison.OrdinalIgnoreCase) ||
-                                      rdns.Contains("afd", StringComparison.OrdinalIgnoreCase) ||
-                                      rdns.Contains("trafficmanager", StringComparison.OrdinalIgnoreCase);
-
-                    if (isLoopback)
-                    {
-                        sb.AppendLine($"    ✗ {ip} → LOOPBACK — DNS is hijacked!");
-                        issues.Add($"{host}: resolves to loopback {ip}");
-                    }
-                    else if (isLinkLocal)
-                    {
-                        sb.AppendLine($"    ✗ {ip} → LINK-LOCAL — DNS appears hijacked");
-                        issues.Add($"{host}: resolves to link-local {ip}");
-                    }
-                    else if (isPrivate)
-                    {
-                        if (cnameHasPrivateLink || validCert)
-                            sb.AppendLine($"    ✓ {ip} → Private Link (cert valid)");
-                        else
-                            sb.AppendLine($"    ✓ {ip} → Private IP (likely Private Link)");
-                    }
-                    else if (isMicrosoft || isKnownAzureRange || cnameHasAfd || validCert)
-                    {
-                        var reason = isMicrosoft ? rdns
-                                   : isKnownAzureRange ? $"Azure IP range ({bytes[0]}.x.x.x)"
-                                   : cnameHasAfd ? "AFD CNAME chain"
-                                   : "valid Microsoft TLS cert";
-                        sb.AppendLine($"    ✓ {ip} → {reason}");
-                    }
-                    else
-                    {
-                        sb.AppendLine($"    ⚠ {ip} → {rdns} — not a recognized Microsoft host");
-                        issues.Add($"{host}: resolves to non-Microsoft IP {ip} ({rdns})");
-                    }
-                }
-
-                if (!issues.Any(i => i.StartsWith(host)))
-                    passed++;
-
-                sb.AppendLine();
             }
-
-            if (issues.Count > 0)
-            {
-                sb.AppendLine("Issues found:");
-                foreach (var issue in issues)
-                    sb.AppendLine($"  ⚠ {issue}");
-            }
-
-            result.ResultValue = issues.Count == 0
-                ? $"All {endpoints.Count} endpoints resolve to legitimate Microsoft IPs"
-                : $"{issues.Count} potential DNS issue(s) detected";
+            foreach (var item in observations) sb.AppendLine(item.Detail);
+            var worst = observations.MaxBy(o => o.Status switch { "Failed" => 3, "Warning" => 2, "Info" => 1, _ => 0 });
+            result.Status = worst.Status;
+            result.ResultValue = worst.Status == "Passed" ? "No unexpected DNS answers observed" : worst.Detail;
             result.DetailedInfo = sb.ToString().Trim();
-            result.Status = issues.Any(i => i.Contains("loopback") || i.Contains("link-local")) ? "Failed"
-                          : issues.Count > 0 ? "Warning" : "Passed";
             if (result.Status != "Passed")
                 result.RemediationUrl = "https://learn.microsoft.com/windows-365/enterprise/requirements-network";
         }
@@ -8211,22 +8074,7 @@ partial class Program
                                         var distKm = HaversineDistanceKm(userLat, userLon, gwLat, gwLon);
                                         sb.AppendLine($"    Gateway coordinates: {gwLat:F4}, {gwLon:F4}");
                                         sb.AppendLine($"    Distance from egress: {FormatDistance(distKm)}");
-                                        // The gateway is AFD-selected from live GLOBAL gateway load/latency,
-                                        // keyed off the egress — NOT the user's VPN/routing or the CPC region.
-                                        // A non-local choice means the nearest region(s) were most likely at
-                                        // capacity / shedding load at connect time (service-side, transient).
-                                        bool gwCrossCountry = !string.IsNullOrWhiteSpace(gwCountry)
-                                            && !string.IsNullOrWhiteSpace(userCountry)
-                                            && !gwCountry.Equals(userCountry, StringComparison.OrdinalIgnoreCase);
-                                        if (distKm > 1500 || (gwCrossCountry && distKm > 1000))
-                                        {
-                                            sb.AppendLine($"    ⚠ AFD selected a gateway {FormatDistance(distKm)} from your egress" +
-                                                (gwCrossCountry ? $" (gateway in {gwCountry}, egress in {userCountry})." : "."));
-                                            sb.AppendLine($"      AFD picks the optimal gateway from live global load/latency; a non-local");
-                                            sb.AppendLine($"      choice usually means your nearest region(s) were at capacity at connect time.");
-                                            sb.AppendLine($"      Service-side and typically transient — re-running later may pick a closer gateway.");
-                                            issues.Add($"AFD selected a non-local gateway ({FormatDistance(distKm)} from egress{(gwCrossCountry ? $", in {gwCountry}" : "")}) — likely transient load-based steering");
-                                        }
+                                        sb.AppendLine("    GeoIP estimates do not identify the cause of gateway selection.");
                                     }
                                 }
                             }
@@ -8583,11 +8431,10 @@ partial class Program
         return r;
     }
 
-    /// <summary>C-TCP-08: DNS Hijacking Check from Cloud PC — reuses existing.</summary>
-    static async Task<TestResult> RunCpcDnsHijackingCheck()
+    static async Task<TestResult> RunCpcDnsAnswerCheck()
     {
-        var r = await RunDnsHijackingCheck();
-        r.Id = "C-TCP-08"; r.Name = "DNS Hijacking (Cloud PC)"; r.Category = "cloudpc-tcp";
+        var r = await RunDnsAnswerCheck();
+        r.Id = "C-TCP-08"; r.Name = "Gateway DNS answers (Cloud PC)"; r.Category = "cloudpc-tcp";
         return r;
     }
 
@@ -10044,7 +9891,7 @@ partial class Program
                 var (sRtt, jitter, loss, egress) = stunEp != null
                     ? await SampleStunBurst(stunEp)
                     : ((double?)null, (double?)null, (double?)null, (string?)null);
-                double? dns = await SampleDnsResolve(gatewayHost);
+                var (dns, dnsError) = await SampleDnsResolve(gatewayHost);
 
                 var anomalies = new List<string>();
 
@@ -10078,7 +9925,7 @@ partial class Program
                     }
                     if (gatewayBaseline.Count < 20) gatewayBaseline.Add(gwRtt.Value);
                 }
-                else
+                else if (gatewayIp != null)
                 {
                     anomalies.Add("gatewayRtt");
                     events.Add(new WatchEvent { ElapsedSeconds = Math.Round(elapsed, 1), Timestamp = ts, Kind = "anomaly", Severity = "warning", Track = "gatewayRtt",
@@ -10099,6 +9946,16 @@ partial class Program
                         Message = $"UDP packet loss {loss.Value:F0}% to TURN relay (UDP 3478)." });
                 }
 
+                if (dnsError != null || gatewayIp == null || stunEp == null)
+                {
+                    var reasons = new List<string>();
+                    if (dnsError != null) reasons.Add($"{gatewayHost}: {dnsError}");
+                    if (gatewayIp == null) reasons.Add("No resolved Gateway IPv4 address; TCP probe not run.");
+                    if (stunEp == null) reasons.Add("No resolved TURN IPv4 address; UDP probe not run.");
+                    anomalies.Add("dnsUnavailable");
+                    events.Add(new WatchEvent { ElapsedSeconds = Math.Round(elapsed, 1), Timestamp = ts, Kind = "anomaly",
+                        Severity = "warning", Track = "dnsUnavailable", Message = string.Join(" ", reasons) });
+                }
                 if (dns.HasValue && dns.Value > 300)
                 {
                     anomalies.Add("dns");
@@ -10239,7 +10096,7 @@ partial class Program
         else if (warnEvents > 0)
         {
             verdict = "warning";
-            summary = $"Minor variability observed ({warnEvents} warning events); the W365 route stayed stable throughout.";
+            summary = $"Scanner recorded {warnEvents} warnings. No route changes observed. See the timeline for failed or unavailable probes.";
         }
         else
         {
@@ -10383,16 +10240,18 @@ partial class Program
         return (mean, jitter, loss, egress);
     }
 
-    static async Task<double?> SampleDnsResolve(string host)
+    static async Task<(double? Elapsed, string? Error)> SampleDnsResolve(string host)
     {
         try
         {
             var sw = Stopwatch.StartNew();
-            var addrs = await Dns.GetHostAddressesAsync(host);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var addrs = await Dns.GetHostAddressesAsync(host, timeout.Token);
             sw.Stop();
-            return addrs.Length > 0 ? sw.Elapsed.TotalMilliseconds : null;
+            return addrs.Length > 0 ? (sw.Elapsed.TotalMilliseconds, null) : (null, "No addresses returned.");
         }
-        catch { return null; }
+        catch (OperationCanceledException) { return (null, "DNS lookup timed out."); }
+        catch (SocketException ex) { return (null, $"DNS lookup failed ({ex.SocketErrorCode})."); }
     }
 
     /// <summary>

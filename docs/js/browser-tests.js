@@ -145,8 +145,8 @@ const ALL_TESTS = [
         category: 'tcp', source: 'local'
     },
     {
-        id: 'L-TCP-08', name: 'DNS Hijacking Check',
-        description: 'Verifies gateway DNS resolves to legitimate Microsoft IPs, not hijacked (requires Local Scanner)',
+        id: 'L-TCP-08', name: 'Gateway DNS answers',
+        description: 'Checks for unexpected DNS answers (requires Local Scanner)',
         category: 'tcp', source: 'local'
     },
     {
@@ -269,8 +269,8 @@ const ALL_TESTS = [
         category: 'cloud', source: 'local'
     },
     {
-        id: '27', name: 'Direct Stream Local Egress',
-        description: 'Checks that Direct Stream traffic egresses locally to the nearest W365 gateway',
+        id: '27', name: 'Gateway and TURN probe locations',
+        description: 'Compares probe locations with estimated HTTPS egress, not the active session',
         category: 'cloud', source: 'local'
     },
 
@@ -332,8 +332,8 @@ const ALL_TESTS = [
         category: 'cloudpc', source: 'cloudpc'
     },
     {
-        id: 'C-TCP-08', name: 'CPC DNS Hijacking',
-        description: 'Checks for DNS hijacking on the Cloud PC',
+        id: 'C-TCP-08', name: 'Host Gateway DNS answers',
+        description: 'Checks for unexpected DNS answers on the host',
         category: 'cloudpc', source: 'cloudpc'
     },
     {
@@ -440,15 +440,15 @@ async function fetchUserLocation() {
                     maximumAge: 300000   // 5 min cache to avoid re-prompting
                 });
             });
-            const lat = pos.coords.latitude;
-            const lon = pos.coords.longitude;
+            const lat = Number(pos.coords.latitude.toFixed(2));
+            const lon = Number(pos.coords.longitude.toFixed(2));
             // Positional accuracy (metres). With enableHighAccuracy:false a
             // laptop typically returns a coarse WiFi/IP-derived fix (often a
             // vendor default such as the Redmond campus), which can be hundreds
             // or thousands of km from the user's true position. Downstream
             // detectors (e.g. upstream-tunnel) MUST NOT treat a coarse fix as
             // ground truth, so we carry the accuracy through.
-            const acc = (typeof pos.coords.accuracy === 'number') ? pos.coords.accuracy : null;
+            const acc = typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy + 800 : null;
             try {
                 const rgUrl = `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lon}&format=json&zoom=10&accept-language=en`;
                 const rgResp = await fetch(rgUrl, { signal: AbortSignal.timeout(6000), headers: { 'User-Agent': 'W365ConnectivityTool/1.0' } });
@@ -770,7 +770,7 @@ async function testUserLocation(test) {
     const lines = [
         `Public IP: ${loc.ip}`,
         `Location: ${loc.city}, ${loc.region}, ${loc.country}`,
-        `Coordinates: ${loc.lat.toFixed(4)}, ${loc.lon.toFixed(4)}`,
+        `Coordinates: ${loc.lat.toFixed(2)}, ${loc.lon.toFixed(2)}`,
         `Source: ${sourceLabel}`
     ];
     if (typeof loc.accuracyM === 'number' && loc.accuracyM > 0) {
@@ -988,16 +988,16 @@ async function testConnectionSpeed(test) {
                 conn.rtt ? `Browser-reported RTT estimate: ${conn.rtt} ms` : '',
             ].filter(Boolean).join('\n');
             const duration = Math.round(performance.now() - t0);
-            return makeResult(test, 'Warning', `Skipped — ${reason}`, detail, duration);
+            return makeResult(test, 'Skipped', `Skipped — ${reason}`, detail, duration);
         }
     }
 
     // Use multiple CDN-hosted files of increasing size to gauge throughput.
     // These are public, cache-busted fetches to well-known CDN endpoints.
     const probes = [
-        { label: 'Small (100 KB)',  url: 'https://speed.cloudflare.com/__down?bytes=102400',   bytes: 102400 },
-        { label: 'Medium (1 MB)',   url: 'https://speed.cloudflare.com/__down?bytes=1048576',  bytes: 1048576 },
-        { label: 'Large (5 MB)',    url: 'https://speed.cloudflare.com/__down?bytes=5242880',  bytes: 5242880 },
+        { label: 'Small (100 KB)',  url: 'https://speed.cloudflare.com/__down?bytes=102400' },
+        { label: 'Medium (1 MB)',   url: 'https://speed.cloudflare.com/__down?bytes=1048576' },
+        { label: 'Large (5 MB)',    url: 'https://speed.cloudflare.com/__down?bytes=5242880' },
     ];
 
     const samples = [];
@@ -1007,13 +1007,17 @@ async function testConnectionSpeed(test) {
             const cacheBust = `&_cb=${Date.now()}-${Math.random().toString(36).slice(2)}`;
             const fetchUrl = probe.url + cacheBust;
             const start = performance.now();
-            const resp = await fetch(fetchUrl, { cache: 'no-store', mode: 'cors' });
+            const resp = await fetch(fetchUrl, { cache: 'no-store', mode: 'cors', signal: AbortSignal.timeout(30000) });
             if (!resp.ok) { lines.push(`${probe.label}: HTTP ${resp.status}`); continue; }
 
             // Read the full response body to ensure we measure complete download
             const blob = await resp.blob();
             const elapsed = (performance.now() - start) / 1000; // seconds
-            const actualBytes = blob.size || probe.bytes;
+            const actualBytes = blob.size;
+            if (!actualBytes || elapsed <= 0) {
+                lines.push(`${probe.label}: empty download or invalid timing`);
+                continue;
+            }
             const mbps = ((actualBytes * 8) / elapsed) / 1e6;
 
             samples.push({ label: probe.label, mbps, elapsed, bytes: actualBytes });
@@ -1040,10 +1044,7 @@ async function testConnectionSpeed(test) {
     }
 
     if (!best) {
-        // Zero successful samples = the browser couldn't download any of the
-        // probe files. That is a hard connectivity problem, not a soft slow-link
-        // warning — surfacing it as Warning trains users to ignore it.
-        return makeResult(test, 'Failed', 'Speed test failed — no probe download succeeded',
+        return makeResult(test, 'Info', 'Bandwidth unavailable — no usable Cloudflare download',
             lines.join('\n'), duration, EndpointConfig.docs.bandwidth);
     }
 
@@ -1267,13 +1268,13 @@ async function testDnsPerformance(test) {
 
     for (const host of targets) {
         const url = `https://${host}/?_dns_t=${Date.now()}`;
+        const start = performance.now();
         try {
-            const start = performance.now();
             await fetch(url, { method: 'HEAD', mode: 'no-cors', cache: 'no-store', signal: AbortSignal.timeout(8000) });
             const elapsed = Math.round(performance.now() - start);
             results.push({ host, time: elapsed, status: 'OK' });
         } catch (e) {
-            const elapsed = Math.round(performance.now() - (t0 + results.length * 100));
+            const elapsed = Math.round(performance.now() - start);
             results.push({ host, time: elapsed, status: 'Error' });
         }
     }

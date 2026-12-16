@@ -555,7 +555,7 @@ function updateMapClientCard(lookup, isSatellite, isTrain) {
     refreshUpstreamTunnelIndicator(isSatellite, isTrain);
 }
 
-// Show/hide the "via upstream tunnel" sub-line on the This Device card.
+// Show the observed distance without inferring how traffic was routed.
 // Safe to call repeatedly (e.g. after the async GeoIP distance lands).
 function refreshUpstreamTunnelIndicator(isSatellite, isTrain) {
     const tunnelEl = document.getElementById('map-client-tunnel');
@@ -580,7 +580,7 @@ function refreshUpstreamTunnelIndicator(isSatellite, isTrain) {
         const distStr = typeof formatDistanceKmMi === 'function'
             ? formatDistanceKmMi(upstreamTunnel.distanceKm)
             : `~${Math.round(upstreamTunnel.distanceKm)} km`;
-        tunnelEl.textContent = `🔒 via upstream tunnel · egress ${distStr} away`;
+        tunnelEl.textContent = `HTTPS egress estimated ${distStr} away`;
         tunnelEl.classList.remove('hidden');
         if (card) card.classList.add('upstream-tunnel');
     } else {
@@ -1307,66 +1307,12 @@ function updateMapRdGwCard(lookup) {
 
     // Show gateway location + proximity as badges from L-TCP-09
     // Use rdweb/client location (not the AFD anycast IP which GeoIP maps to Redmond)
-    let rdgwLocationStr = '';
     if (gwUsed && gwUsed.detailedInfo) {
         const locInfo = extractRdGwLocationWithProximity(gwUsed.detailedInfo);
         if (locInfo.location) {
             setFlaggedBadge('map-rdgw-loc-badge', `📍 ${locInfo.location}`, 'location-badge', locInfo.location);
-            rdgwLocationStr = locInfo.location;
         }
-        if (locInfo.proximity) {
-            // The gateway is AFD-selected by the user's location, so it should be
-            // near the user. The measured client RTT is the authoritative signal;
-            // when a region-name/GeoIP lookup claims "far" but the RTT proves the
-            // serving gateway is near, trust the measurement and show Near.
-            const measurablyNear = gatewayLatencyProvesLocal(lookup);
-            const measuredMs = gatewayMeasuredRttMs(lookup);
-            const nearLabel = measuredMs != null ? `✔ Near (${measuredMs} ms)` : '✔ Near';
-            if (locInfo.proximity.includes('✔') || locInfo.proximity.includes('Near') || locInfo.proximity.includes('near')) {
-                setBadge('map-rdgw-prox-badge', '✔ Near', 'proximity-near');
-            } else if (locInfo.proximity.includes('⚠') || locInfo.proximity.includes('Far') || locInfo.proximity.includes('far')) {
-                if (measurablyNear) {
-                    setBadge('map-rdgw-prox-badge', nearLabel, 'proximity-near');
-                } else if (egressGenuinelyFar(lookup)) {
-                    setBadge('map-rdgw-prox-badge', '⚠ Suboptimal · follows distant egress', 'proximity-far');
-                } else {
-                    setBadge('map-rdgw-prox-badge', '⚠ Far', 'proximity-far');
-                }
-            } else if (locInfo.proximity.includes('≈') || locInfo.proximity.includes('Moderate')) {
-                setBadge('map-rdgw-prox-badge', '≈ Moderate', 'proximity-moderate');
-            } else {
-                // Scanner provided a distance value but no near/far judgment — parse km
-                const kmMatch = locInfo.proximity.match(/(\d[\d,]*)\s*km/i);
-                if (kmMatch) {
-                    const km = parseInt(kmMatch[1].replace(/,/g, ''), 10);
-                    if (km < 2000) setBadge('map-rdgw-prox-badge', `✔ ${locInfo.proximity}`, 'proximity-near');
-                    else if (km < 5000) setBadge('map-rdgw-prox-badge', `≈ ${locInfo.proximity}`, 'proximity-moderate');
-                    else if (measurablyNear) setBadge('map-rdgw-prox-badge', nearLabel, 'proximity-near');
-                    else if (egressGenuinelyFar(lookup)) setBadge('map-rdgw-prox-badge', '⚠ Suboptimal · follows distant egress', 'proximity-far');
-                    else setBadge('map-rdgw-prox-badge', `⚠ ${locInfo.proximity}`, 'proximity-far');
-                }
-            }
-        } else if (rdgwLocationStr) {
-            // Scanner didn't include proximity — compute from region groups
-            const user = getUserLocationContext(lookup);
-            const serviceCoords = getServiceCoords(rdgwLocationStr);
-            const prox = checkServiceProximity(user.countryCode, rdgwLocationStr, user.coords, serviceCoords);
-            if (prox && prox.level === 'far') {
-                // A low measured RTT proves the AFD-selected gateway is actually
-                // near the user; trust it over a region-name/centroid "far".
-                if (gatewayLatencyProvesLocal(lookup)) {
-                    const measuredMs = gatewayMeasuredRttMs(lookup);
-                    const nearLabel = measuredMs != null ? `✔ Near (${measuredMs} ms)` : '✔ Near';
-                    setBadge('map-rdgw-prox-badge', nearLabel, 'proximity-near');
-                } else if (egressGenuinelyFar(lookup)) {
-                    setBadge('map-rdgw-prox-badge', '⚠ Suboptimal · follows distant egress', 'proximity-far');
-                } else {
-                    setBadge('map-rdgw-prox-badge', prox.label, prox.cssClass);
-                }
-            } else if (prox && prox.level === 'ok') {
-                setBadge('map-rdgw-prox-badge', prox.label, prox.cssClass);
-            }
-        }
+        if (locInfo.proximity) setBadge('map-rdgw-prox-badge', `Est. from egress: ${locInfo.proximity}`, 'proximity-moderate');
     }
 
     // Latency badge — render dual when both client and Cloud PC probed the gateway.
@@ -2015,8 +1961,9 @@ function updateMapSecurityBar(lookup) {
     const cpcOnly = typeof cloudPcMode !== 'undefined' && cloudPcMode;
     const dnsChecks = (cpcOnly ? [lookup['C-TCP-08']] : [lookup['L-TCP-08'], lookup['C-TCP-08']])
         .filter(t => t && !['NotRun', 'Pending', 'Skipped'].includes(t.status));
+    const dnsRank = { Passed: 0, Info: 1, Warning: 2, Error: 3, Failed: 3 };
     const dns = dnsChecks.reduce((worst, test) =>
-        !worst || worstStatus(worst.status, test.status) === test.status ? test : worst, null);
+        !worst || dnsRank[test.status] > dnsRank[worst.status] ? test : worst, null);
     const dnsSide = dns === lookup['C-TCP-08'] ? 'Cloud PC / Host' : 'Client';
     const gwUsed = lookup['L-TCP-09'];
     const bar = document.getElementById('map-security-bar');
@@ -2028,7 +1975,11 @@ function updateMapSecurityBar(lookup) {
         const text = document.getElementById(id + '-text');
         if (!badge || !icon || !text) return;
 
-        if (test && test.status !== 'NotRun' && test.status !== 'Pending') {
+        if (test?.status === 'Info' && labels.info) {
+            icon.textContent = '·';
+            text.textContent = labels.info;
+            badge.className = 'security-badge pending';
+        } else if (test && test.status !== 'NotRun' && test.status !== 'Pending') {
             if (test.status === 'Passed') {
                 icon.textContent = '✓';
                 text.textContent = labels.pass;
@@ -2052,9 +2003,10 @@ function updateMapSecurityBar(lookup) {
     });
 
     updateSecBadge('sec-dns-badge', dns, {
-        pass: `No DNS Hijacking (${dnsChecks.length === 2 ? 'Client + Host' : dnsSide})`,
-        fail: `DNS Hijacking Detected (${dnsSide})`,
-        pending: 'DNS Hijacking'
+        pass: `DNS answers checked (${dnsChecks.length === 2 ? 'Client + Host' : dnsSide})`,
+        fail: `Review DNS answers (${dnsSide})`,
+        info: `DNS coverage limited (${dnsSide})`,
+        pending: 'Gateway DNS answers'
     });
 
     updateSecBadge('sec-proxy-badge', proxy, {
@@ -2100,68 +2052,9 @@ function updateMapSecurityBar(lookup) {
     if (gwBadge && gwIcon && gwText) {
         if (gwUsed && gwUsed.status !== 'NotRun' && gwUsed.status !== 'Pending') {
             const info = extractRdGwLocationWithProximity(gwUsed.detailedInfo);
-            // The gateway is AFD-selected by the user's location, so it should be
-            // near the user. A low measured client RTT is the authoritative
-            // proximity proof; trust it over a region-name/GeoIP "far" verdict.
-            const measurablyNear = gatewayLatencyProvesLocal(lookup);
-            if (info.proximity && (info.proximity.includes('✔') || info.proximity.includes('Near'))) {
-                gwIcon.textContent = '✓';
-                gwText.textContent = 'Gateway Near You';
-                gwBadge.className = 'security-badge';
-            } else if (info.proximity && (info.proximity.includes('⚠') || info.proximity.includes('Far'))) {
-                if (measurablyNear) {
-                    gwIcon.textContent = '✓';
-                    gwText.textContent = 'Gateway Near You';
-                    gwBadge.className = 'security-badge';
-                } else if (egressGenuinelyFar(lookup)) {
-                    gwIcon.textContent = '✗';
-                    gwText.textContent = 'Egress Far — Gateway Suboptimal';
-                    gwBadge.className = 'security-badge warn';
-                } else {
-                    gwIcon.textContent = '✗';
-                    gwText.textContent = 'Gateway Far Away';
-                    gwBadge.className = 'security-badge warn';
-                }
-            } else if (info.proximity) {
-                // Parse km value from proximity string (e.g. "~59 km")
-                const kmMatch = info.proximity.match(/([\d,.]+)\s*km/);
-                if (kmMatch) {
-                    const km = parseFloat(kmMatch[1].replace(/,/g, ''));
-                    if (km < 2000) {
-                        gwIcon.textContent = '✓';
-                        gwText.textContent = `Gateway ${Math.round(km)} km`;
-                        gwBadge.className = 'security-badge';
-                    } else if (km < 5000) {
-                        gwIcon.textContent = '≈';
-                        gwText.textContent = `Gateway ${Math.round(km)} km`;
-                        gwBadge.className = 'security-badge warn';
-                    } else if (measurablyNear) {
-                        gwIcon.textContent = '✓';
-                        gwText.textContent = 'Gateway Near You';
-                        gwBadge.className = 'security-badge';
-                    } else if (egressGenuinelyFar(lookup)) {
-                        gwIcon.textContent = '✗';
-                        gwText.textContent = 'Egress Far — Gateway Suboptimal';
-                        gwBadge.className = 'security-badge warn';
-                    } else {
-                        gwIcon.textContent = '✗';
-                        gwText.textContent = `Gateway ${Math.round(km)} km`;
-                        gwBadge.className = 'security-badge warn';
-                    }
-                } else {
-                    gwIcon.textContent = '≈';
-                    gwText.textContent = 'Gateway Moderate Distance';
-                    gwBadge.className = 'security-badge warn';
-                }
-            } else if (info.location) {
-                gwIcon.textContent = '✓';
-                gwText.textContent = `Gateway: ${info.location}`;
-                gwBadge.className = 'security-badge';
-            } else {
-                gwIcon.textContent = '·';
-                gwText.textContent = 'Gateway Proximity';
-                gwBadge.className = 'security-badge pending';
-            }
+            gwIcon.textContent = '≈';
+            gwText.textContent = info.location ? `Gateway: ${info.location}` : 'Gateway location unavailable';
+            gwBadge.className = 'security-badge pending';
         } else {
             gwIcon.textContent = '·';
             gwText.textContent = 'Gateway Proximity';
@@ -2170,7 +2063,7 @@ function updateMapSecurityBar(lookup) {
     }
 
     // Overall bar background — any warning/fail?
-    const checks = [tls, dns];
+    const checks = [tls, dns?.status === 'Info' ? null : dns];
     const anyBad = paths.some(p => p.warning) || checks.some(t => t && t.status !== 'Passed' && t.status !== 'NotRun' && t.status !== 'Pending' && t.status !== 'Skipped');
     if (bar) {
         bar.className = 'map-security-bar' + (anyBad ? ' has-warning' : '');
