@@ -199,6 +199,7 @@ these:
   selection, not subsequent forwarding. A proxy accepting a scanner probe
   does not establish the Windows App policy. Never promote a physical route,
   the browser ISP or an unknown result to verified session bypass.
+- **Match evidence to the tested service.** Gateway certificate and Windows DNS observations must match the Gateway hostname, not the discovery or fallback host. An unfamiliar chain or steering indicator can prevent a direct verdict, never establish forwarding on its own. `L-UDP-06` retains its legacy ID but tests only TLS over TCP 443. Keep it out of UDP path conclusions. Keep unassessed IPv6 and unrecognised virtual interfaces inconclusive.
 - **Findings labelled with a specific technical cause must be deterministic
   about that cause; otherwise rename the finding to what it actually
   detects.** Example: "different HTTP and STUN egress IPs in the same

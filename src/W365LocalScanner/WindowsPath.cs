@@ -66,6 +66,79 @@ partial class Program
     [DllImport("kernel32.dll")]
     static extern IntPtr GlobalFree(IntPtr value);
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct UserProxyConfig
+    {
+        internal int AutoDetect;
+        internal IntPtr ConfigUrl, Proxy, Bypass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct AutoProxyOptions
+    {
+        internal uint Flags, DetectFlags;
+        internal IntPtr ConfigUrl, Reserved;
+        internal uint ReservedFlags;
+        internal int AutoLogon;
+    }
+
+    [DllImport("winhttp.dll", SetLastError = true)]
+    static extern bool WinHttpGetIEProxyConfigForCurrentUser(out UserProxyConfig config);
+
+    [DllImport("winhttp.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
+    static extern IntPtr WinHttpOpen(string agent, uint access, IntPtr proxy, IntPtr bypass, uint flags);
+
+    [DllImport("winhttp.dll", SetLastError = true, CharSet = CharSet.Unicode, ExactSpelling = true)]
+    static extern bool WinHttpGetProxyForUrl(IntPtr session, string url, ref AutoProxyOptions options, out ProxyInfo info);
+
+    [DllImport("winhttp.dll")]
+    static extern bool WinHttpCloseHandle(IntPtr handle);
+
+    static string? ResolveAutomaticProxy(Uri target)
+    {
+        if (!WinHttpGetIEProxyConfigForCurrentUser(out var config))
+            return $"Settings unavailable ({Marshal.GetLastWin32Error()})";
+        IntPtr session = IntPtr.Zero;
+        try
+        {
+            bool pac = config.ConfigUrl != IntPtr.Zero;
+            if (!pac && config.AutoDetect == 0) return null;
+            session = WinHttpOpen("W365LocalScanner", 1, IntPtr.Zero, IntPtr.Zero, 0);
+            if (session == IntPtr.Zero) return $"Unavailable ({Marshal.GetLastWin32Error()})";
+            // Use the configured script or WPAD (DHCP + DNS), never supply credentials.
+            var options = new AutoProxyOptions
+            {
+                Flags = pac ? 2u : 1u, DetectFlags = pac ? 0u : 3u, ConfigUrl = config.ConfigUrl
+            };
+            if (!WinHttpGetProxyForUrl(session, target.AbsoluteUri, ref options, out var info))
+            {
+                var error = Marshal.GetLastWin32Error();
+                return !pac && error == 12180 ? "No WPAD configuration found" : $"Resolution failed ({error})";
+            }
+            return ReadProxyDecision(target, info);
+        }
+        finally
+        {
+            if (session != IntPtr.Zero) WinHttpCloseHandle(session);
+            if (config.ConfigUrl != IntPtr.Zero) GlobalFree(config.ConfigUrl);
+            if (config.Proxy != IntPtr.Zero) GlobalFree(config.Proxy);
+            if (config.Bypass != IntPtr.Zero) GlobalFree(config.Bypass);
+        }
+    }
+
+    internal static string ConnectStatus(string line)
+    {
+        var match = Regex.Match(line, @"^HTTP/1\.[01] +([0-9]{3})(?: |$)");
+        if (!match.Success) return "Invalid HTTP response";
+        return match.Groups[1].Value switch
+        {
+            "407" => "Authentication required (407)",
+            "403" => "Forbidden (403)",
+            var code when code[0] == '2' => "Accepted",
+            var code => $"HTTP {code}"
+        };
+    }
+
     internal static string MachineProxy(Uri target, string? setting, string? bypass)
     {
         foreach (var rule in (bypass ?? "").Split([';', ',', ' '], StringSplitOptions.RemoveEmptyEntries))
@@ -92,6 +165,11 @@ partial class Program
             notes.Add($"WinHTTP settings unavailable ({Marshal.GetLastWin32Error()}).");
             return "Unknown";
         }
+        return ReadProxyDecision(target, info);
+    }
+
+    static string ReadProxyDecision(Uri target, ProxyInfo info)
+    {
         try
         {
             return info.AccessType switch
@@ -111,6 +189,11 @@ partial class Program
     static async Task InspectProxy(PathEvidence path, Uri target)
     {
         path.WinHttp = StaticWinHttp(target, path.Notes);
+        try
+        {
+            path.AutoProxy = await Task.Run(() => ResolveAutomaticProxy(target)).WaitAsync(TimeSpan.FromSeconds(8));
+        }
+        catch (TimeoutException) { path.AutoProxy = "Timed out"; }
         var settings = InspectRdpClientProxyConfig();
         path.Incomplete |= settings.Any(s => !s.StartsWith("mstsc RDGClientTransport: Auto", StringComparison.Ordinal));
         path.Notes.AddRange(settings);
@@ -151,10 +234,9 @@ partial class Program
             path.Notes.Add("Manual CONNECT check not applicable to this proxy scheme.");
             return;
         }
-        var check = await ProbeProxyConnectAsync(selected, target.Host, target.Port, TimeSpan.FromSeconds(5));
-        path.ConnectAccepted = check.Ok;
-        path.Notes.Add(check.Ok ? "HTTP CONNECT accepted for this scanner probe only." :
-            "Unauthenticated CONNECT did not succeed; authentication may be required.");
+        path.ConnectOutcome = await ProbeProxyConnectAsync(selected, target.Host, target.Port, TimeSpan.FromSeconds(5));
+        path.ConnectAccepted = path.ConnectOutcome == "Accepted";
+        path.Notes.Add("CONNECT tests the scanner only, without proxy authentication.");
     }
 
     static Dictionary<int, string> RunningNetworkProcesses()

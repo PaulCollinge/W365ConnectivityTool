@@ -1227,6 +1227,11 @@ function sanitizePathEvidence(p) {
         scope: text(p.scope), verdict: p.verdict, route: text(p.route), host: text(p.host),
         endpoint: text(p.endpoint), rttMs: Number.isFinite(p.rttMs) && p.rttMs >= 0 ? p.rttMs : undefined,
         proxy: text(p.proxy), winHttp: text(p.winHttp), systemProxy: text(p.systemProxy),
+        autoProxy: text(p.autoProxy), connectOutcome: text(p.connectOutcome),
+        ipCoverage: text(p.ipCoverage), egressContext: text(p.egressContext),
+        dnsCheck: p.dnsCheck && { host: text(p.dnsCheck.host), indicator: text(p.dnsCheck.indicator), addresses: strings(p.dnsCheck.addresses) },
+        tlsCheck: p.tlsCheck && { host: text(p.tlsCheck.host), address: text(p.tlsCheck.address),
+            issuer: text(p.tlsCheck.issuer), assessment: text(p.tlsCheck.assessment) },
         connectAccepted: typeof p.connectAccepted === 'boolean' ? p.connectAccepted : undefined,
         incomplete: p.incomplete === true,
         https: egress(p.https), turn: egress(p.turn), components: strings(p.components), notes: strings(p.notes),
@@ -2155,9 +2160,9 @@ async function generateExportText() {
             } else if (reportCgnHops.length > 0) {
                 lines.push(`    ⚠ CGNAT confirmed:    Traceroute shows CGN hop(s): ${reportCgnHops.join(', ')}`);
             } else if (reportTurnSplit) {
-                lines.push(`    ℹ Split-path:         stun.azure.com egresses differently from the W365 TURN relay path${reportSwgAgent ? ` (${reportSwgAgent} forwarding)` : ''}`);
+                lines.push(`    ℹ Split-path:         stun.azure.com and the W365 TURN probe saw different addresses${reportSwgAgent ? ` (${reportSwgAgent} running)` : ''}`);
                 lines.push(`                          HTTP: ${reportHttpIp} [${httpLabel}]  ·  W365 TURN: ${reportTurnIp}  ·  stun.azure.com: ${reportStunIp} [${stunLabel}]`);
-                lines.push(`                          stun.azure.com is not a Windows 365 range — the Direct Stream path is unaffected by this split`);
+                lines.push(`                          This difference does not establish Direct Stream bypass.`);
             } else if (reportIsSplitPath) {
                 lines.push(`    ℹ Split-path:         HTTP and UDP STUN exit in different countries/regions${reportSwgAgent ? ` (${reportSwgAgent} forwarding likely)` : ''}`);
                 lines.push(`                          HTTP: ${reportHttpIp} [${httpLabel}]  ·  STUN: ${reportStunIp} [${stunLabel}]`);
@@ -2217,8 +2222,8 @@ async function generateExportText() {
         if (reportNatLine) lines.push(reportNatLine);
         if (turnVpn && !turnVpn.pathEvidence) lines.push(`    TURN routing:        ${turnVpn.resultValue}`);
         if (turnTls) {
-            const icon = turnTls.status === 'Passed' ? '✓' : '⚠';
-            lines.push(`    ${icon} TLS Inspection:   ${turnTls.resultValue}`);
+            const icon = turnTls.status === 'Passed' ? '✓' : turnTls.status === 'Info' ? 'i' : '⚠';
+            lines.push(`    ${icon} Relay hostname TLS (TCP 443, not UDP): ${turnTls.resultValue}`);
         }
         if (reportIsCgnat) {
             const natR = r('B-UDP-02');
@@ -2867,6 +2872,7 @@ function pathFields(p) {
     return {
         'Assessment': p.verdict,
         'Windows route': p.route,
+        'Address coverage': p.ipCoverage,
         'Adapter for tested IP': p.endpoint && p.routes?.find(r => r.destination === p.endpoint)?.adapter,
         'Route adapters': adapters.join(', '),
         'Service': p.host,
@@ -2874,7 +2880,13 @@ function pathFields(p) {
         'Response time': p.rttMs != null ? `${p.rttMs} ms` : '',
         'Scanner proxy': p.proxy,
         'User proxy / PAC': p.systemProxy,
-        'WinHTTP': p.winHttp,
+        'Static WinHTTP': p.winHttp,
+        'Automatic WinHTTP (PAC/WPAD)': p.autoProxy,
+        'Unauthenticated CONNECT': p.connectOutcome,
+        'Gateway DNS (Windows)': p.dnsCheck && [p.dnsCheck.host, ...(p.dnsCheck.addresses || [])].filter(Boolean).join(' · '),
+        'Possible DNS steering': p.dnsCheck?.indicator,
+        'Gateway TLS': p.tlsCheck && [p.tlsCheck.host, p.tlsCheck.address, p.tlsCheck.assessment, p.tlsCheck.issuer].filter(Boolean).join(' · '),
+        'Exit network': p.egressContext,
         'HTTPS egress': egress(p.https),
         'TURN egress': egress(p.turn),
         'Live client connections': (p.live || []).map(s => `${s.kind || 'Gateway'}: ${s.remote} via ${s.adapter}`).sort().join(', '),
@@ -3712,23 +3724,18 @@ async function updateKeyFindings(results) {
                     add('kf-pass', 'Dual-stack network', 'IPv4 + IPv6 in use ' + tag('pass', 'Normal'),
                         `HTTP: ${esc(httpEgressIp)} (${esc(httpOrg) || 'IPv6'}) · UDP: ${esc(stunReflexiveIp)} (${esc(stunOrg) || 'IPv4'})`);
                 } else if (turnSplit) {
-                    const rdpUdpDirect = turnReflexiveIp === httpEgressIp;
                     add('kf-info', 'Split Routing',
-                        (swgAgent
-                            ? `${esc(swgAgent)} forwards stun.azure.com — W365 TURN path bypasses it`
-                            : 'stun.azure.com takes a different path from the W365 TURN relay')
-                        + (rdpUdpDirect ? ' ' + tag('pass', 'Direct Stream UDP unaffected') : ''),
+                        'The browser STUN and TURN probes saw different public IPs. This does not verify bypass.',
                         `HTTP: ${esc(httpEgressIp)} [${esc(httpLoc)}] · W365 TURN: ${esc(turnReflexiveIp)} · stun.azure.com: ${esc(stunReflexiveIp)} [${esc(stunLoc)}] (${esc(stunOrg || 'unknown org')}). stun.azure.com is not a Windows 365 range.`);
                 } else if (httpProvider && !stunProvider) {
-                    // SWG proxies HTTP only — UDP goes direct. Good for RDP Shortpath.
-                    add('kf-pass', 'Split Routing',
-                        `${esc(httpProvider)} proxies HTTP — UDP bypasses proxy ` + tag('pass', 'Direct Stream Shortpath OK'),
+                    add('kf-info', 'Split Routing',
+                        `The web test used a ${esc(httpProvider)} address. Check the TURN result separately.`,
                         `HTTP: ${esc(httpEgressIp)} (${esc(httpOrg)}) · UDP: ${esc(stunReflexiveIp)} (${esc(stunOrg)})`);
                 } else if (swgAgent || stunProvider) {
                     add('kf-info', 'Split Routing',
                         swgAgent
-                            ? `HTTP and UDP STUN exit via different paths — ${esc(swgAgent)} forwarding likely`
-                            : `UDP STUN routed via ${esc(stunProvider)}`,
+                            ? `Web and STUN addresses differ. ${esc(swgAgent)} is running.`
+                            : `Browser STUN saw an address associated with ${esc(stunProvider)}`,
                         `HTTP: ${esc(httpEgressIp)} [${esc(httpLoc)}] (${esc(httpOrg || 'direct')}) · STUN: ${esc(stunReflexiveIp)} [${esc(stunLoc)}] (${esc(stunOrg || 'unknown org')}). ${stunNote}`);
                 } else if (stunCountry && httpCountry &&
                            stunCountry.toUpperCase() === httpCountry.toUpperCase()) {
@@ -3766,6 +3773,7 @@ async function updateKeyFindings(results) {
         const details = Object.entries(fields).filter(([key, value]) => value && key !== 'Assessment')
             .map(([key, value]) => `${key}: ${esc(value)}`);
         for (const s of p?.live || []) details.push(esc(`${s.process} PID ${s.pid}: ${s.local} → ${s.remote} ${s.listener || ''}`));
+        for (const note of p?.notes || []) details.push(esc(note));
         if (p?.components?.length) details.push('Running software may not handle this connection.');
         if (row.result.resultValue) details.push(esc(row.result.resultValue));
         const technical = `<details class="kf-routing-details"><summary>Technical details · ${tcp ? 'TCP 443' : 'UDP 3478'}</summary>` +
@@ -3813,9 +3821,9 @@ async function updateKeyFindings(results) {
                 break;
             default:
                 title = 'Could not confirm the route';
-                reason = p?.live?.some(s => s.kind && s.kind !== 'Gateway')
+                reason = row.explanation || (p?.live?.some(s => s.kind && s.kind !== 'Gateway')
                     ? 'The remote desktop client connected to a possible proxy, but the scanner could not see where it sent the traffic.'
-                    : 'Run the latest scanner while connected. If the result is still unclear, ask your network team to check the connection logs.';
+                    : 'Run the latest scanner while connected. If the result is still unclear, ask your network team to check the connection logs.');
         }
         add(row.warning ? 'kf-issue' : row.direct ? 'kf-direct' : 'kf-path',
             `${side} · ${row.connection} connection`, esc(title),
@@ -3825,21 +3833,13 @@ async function updateKeyFindings(results) {
         add('kf-path', 'Recent Direct Stream transport', esc(r('17b').resultValue), 'Recent events can include other sessions. Transport type alone does not establish VPN bypass.');
     }
     // ── 8. TLS Inspection ──
-    const tlsTcp = r('L-TCP-06');
-    const tlsUdp = r('L-UDP-06');
-    if (tlsTcp && tlsTcp.status !== 'NotRun' && tlsTcp.status !== 'Pending') {
-        const tcpClean = tlsTcp.status === 'Passed';
-        const udpClean = !tlsUdp || tlsUdp.status === 'Passed' || tlsUdp.status === 'NotRun';
-        if (tcpClean && udpClean) {
-            add('kf-pass', 'TLS Inspection', 'None — certificates direct from Microsoft');
-        } else {
-            const paths = [];
-            if (!tcpClean) paths.push('TCP');
-            if (tlsUdp && tlsUdp.status !== 'Passed' && tlsUdp.status !== 'NotRun') paths.push('UDP');
-            add('kf-error', 'TLS Inspection',
-                `🔺 Detected on ${paths.join(' & ')} — decrypting/re-encrypting adds latency and degrades reliability`,
-                `See ${rdpOptLink}`);
-        }
+    for (const id of ['L-TCP-06', 'C-TCP-06']) {
+        const tls = r(id);
+        if (!tls || ['NotRun', 'Pending', 'Skipped'].includes(tls.status)) continue;
+        const label = `${id.startsWith('C') ? 'Host' : 'Device'} · Gateway certificate`;
+        if (tls.status === 'Passed') add('kf-pass', label, 'No sign of TLS inspection on the tested endpoint.');
+        else add('kf-issue', label, esc(tls.resultValue || 'Certificate check incomplete'),
+            `Check the certificate chain and TLS inspection policy. A failed check alone does not prove interception. See ${rdpOptLink}`);
     }
 
     // ── 9. DNS ──
@@ -4006,7 +4006,7 @@ async function updateKeyFindings(results) {
     } else if (observations.length) {
         badgeCls = 'ok'; badgeIcon = 'ℹ';
         headline = 'No blocking issues detected';
-        subline = routingRows.every(row => row.direct)
+        subline = routingRows.length > 0 && routingRows.every(row => row.direct)
             ? 'The Direct Stream tests found no signs of VPN or proxy routing. Windows App may use different network rules.'
             : 'The scanner could not confirm every route. Review the results below before changing network settings.';
     } else {

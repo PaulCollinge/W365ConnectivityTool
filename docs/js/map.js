@@ -1950,8 +1950,8 @@ function detectSwgSplitEgress(lookup) {
     return {
         present: true,
         provider: name,
-        label: `${name} · W365 bypasses`,
-        title: `A Secure Web Gateway / ZTNA agent (${name}) is forwarding some traffic, but the Windows 365 Direct Stream/TURN ranges are correctly excluded — so W365 egresses directly. The route-table proxy check (L-TCP-07) cannot see WFP/DNS-based SWGs, which is why this would otherwise show "No VPN / SWG / Proxy".`
+        label: 'Different public IPs',
+        title: 'The probes saw different public IPs. Check the Gateway and TURN results separately before concluding that traffic bypasses a security service.'
     };
 }
 
@@ -1978,7 +1978,22 @@ function rdpPathRows(lookup) {
             const physical = verdict === 'Unknown' && evidence?.route === 'Physical';
             const showRoute = physical && !sameIp;
             const showProxy = showRoute && protocol === 'TCP' && evidence.proxy === 'Direct';
-            if (physical) {
+            let explanation;
+            if (verdict === 'Unknown' && evidence) {
+                if (protocol === 'TCP' && evidence.tlsCheck?.assessment === 'Certificate needs review')
+                    explanation = 'The Gateway certificate needs review. Check its issuer and TLS inspection settings.';
+                else if (protocol === 'TCP' && evidence.dnsCheck?.indicator)
+                    explanation = `Gateway DNS suggests possible steering via ${evidence.dnsCheck.indicator}. Check the forwarding policy.`;
+                else if (protocol === 'TCP' && evidence.connectOutcome)
+                    explanation = `Proxy test: ${evidence.connectOutcome}. This does not show whether Windows App used the proxy.`;
+                else if (evidence.ipCoverage?.includes('IPv6')) explanation = evidence.ipCoverage;
+                else if (protocol === 'TCP' && [evidence.proxy, evidence.systemProxy, evidence.winHttp, evidence.autoProxy]
+                    .some(v => v && !['Direct', 'No WPAD configuration found'].includes(v)))
+                    explanation = 'Proxy checks disagree or are incomplete. Compare the scanner, user and WinHTTP decisions.';
+                else if (protocol === 'UDP') explanation = evidence.egressContext;
+            }
+            if (explanation) text = `${label}: ${explanation}`;
+            else if (physical) {
                 if (showProxy) {
                     text = `${label}: Windows chose a physical adapter; no proxy selected for the gateway test`;
                 } else if (sameIp) {
@@ -1988,7 +2003,7 @@ function rdpPathRows(lookup) {
                 }
             }
             const connection = protocol === 'TCP' ? 'Gateway' : 'TURN';
-            rows.push({ label, connection, verdict, warning, result, text, sameIp, direct, summary });
+            rows.push({ label, connection, verdict, warning, result, text, sameIp, direct, summary, explanation });
         }
     }
     return rows;
@@ -2031,8 +2046,8 @@ function updateMapSecurityBar(lookup) {
     }
 
     updateSecBadge('sec-tls-badge', tls, {
-        pass: 'No TLS Inspection',
-        fail: 'TLS Inspection Detected',
+        pass: 'Gateway certificate check passed',
+        fail: 'Review Gateway certificate',
         pending: 'TLS Inspection'
     });
 

@@ -1,5 +1,6 @@
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Text.Json;
 
 namespace W365LocalScanner.Tests;
@@ -7,6 +8,95 @@ namespace W365LocalScanner.Tests;
 [TestClass]
 public sealed class RdpPathTests
 {
+    static PathEvidence Gateway() => new()
+    {
+        Host = "gateway", Endpoint = "40.64.144.1", RttMs = 10, Route = "Physical",
+        Proxy = "Direct", WinHttp = "Direct", SystemProxy = "Direct"
+    };
+
+    [TestMethod]
+    public void OnlyRecognisedGuestDevicesOrCellularMayUseStandardRoutes()
+    {
+        const string nic = "Microsoft Hyper-V Network Adapter";
+        const string device = @"VMBUS\{F8615163-DF3E-46C5-913F-F2D2F965ED0E}\instance";
+        var path = Gateway();
+        path.Route = Program.InterfaceKind(NetworkInterfaceType.Ethernet, nic, false, null);
+        Assert.AreEqual("Unknown", path.Decide(false, true));
+        path.Route = Program.InterfaceKind(NetworkInterfaceType.Ethernet, nic, true, device);
+        Assert.AreEqual("Likely tunnelled", path.Decide(false, true));
+        foreach (var kind in new[] {
+            Program.InterfaceKind(NetworkInterfaceType.Wwanpp, "5G", false, null),
+            Program.InterfaceKind(NetworkInterfaceType.Wwanpp2, "Mobile", false, null),
+            Program.InterfaceKind(NetworkInterfaceType.Ethernet, nic, false, device),
+            Program.InterfaceKind(NetworkInterfaceType.Ethernet, "VMware VMXNET3", false, @"PCI\VEN_15AD&DEV_07B0") })
+        {
+            path.Route = kind;
+            Assert.AreEqual("Appears direct", path.Decide(false, true));
+            Assert.AreEqual("Unknown", path.Decide(true, true));
+        }
+    }
+
+    [TestMethod]
+    public void GatewayChecksAreHostSpecificAndCannotClassifyUdp()
+    {
+        var dns = new GatewayDns("gateway", null, ["40.64.144.1"]);
+        var tls = new GatewayTls("GATEWAY", "40.64.144.1", "issuer", "Expected chain");
+        var path = Gateway();
+        path.AttachGatewayChecks(dns, tls);
+        Assert.AreEqual("Appears direct", path.Decide(false, true));
+        path.AttachGatewayChecks(dns with { Indicator = "SWG" }, tls);
+        Assert.AreEqual("Unknown", path.Decide(false, true));
+        path.AttachGatewayChecks(dns, tls with { Assessment = "Certificate needs review" });
+        Assert.AreEqual("Unknown", path.Decide(false, true));
+        path.Turn = new("203.0.113.4", null, "Direct");
+        Assert.AreEqual("Appears direct", path.Decide(true, true));
+        path = Gateway();
+        path.AttachGatewayChecks(dns, tls with { Host = "rdweb.wvd.microsoft.com" });
+        Assert.IsNull(path.TlsCheck);
+        Assert.AreEqual("Unknown", path.Decide(false, true));
+    }
+
+    [TestMethod]
+    public void CoverageOrCloudOwnershipCannotProveBypass()
+    {
+        var path = Gateway();
+        Program.SetIpCoverage(path, false, true);
+        Assert.AreEqual("Appears direct", path.Decide(false, true));
+        foreach (bool ipv4 in new[] { true, false })
+        {
+            path = Gateway();
+            Program.SetIpCoverage(path, true, ipv4);
+            Assert.AreEqual("Unknown", path.Decide(false, true));
+            StringAssert.Contains(path.Describe(), "IPv6");
+        }
+        path = Gateway();
+        foreach (var org in new[] { "AS8075 Microsoft", "AS16509 Amazon" })
+        {
+            var classification = Program.ClassifySource(IPAddress.Parse("20.0.0.1"), org, null, null);
+            path.Https = path.Turn = new("20.0.0.1", org, classification);
+            Assert.AreEqual("Unknown", path.Decide(true, true));
+        }
+    }
+
+    [TestMethod]
+    public void ProxyOutcomesDoNotConfuseAuthenticationAndAcceptance()
+    {
+        var path = Gateway();
+        path.AutoProxy = "http://proxy:8080";
+        Assert.AreEqual("Unknown", path.Decide(false, true));
+        path.Proxy = path.AutoProxy;
+        path.ConnectOutcome = Program.ConnectStatus("HTTP/1.1 407 Proxy Authentication Required");
+        StringAssert.Contains(path.ConnectOutcome, "407");
+        Assert.AreEqual("Unknown", path.Decide(false, true));
+        path.ConnectOutcome = Program.ConnectStatus("HTTP/1.1 403 Forbidden");
+        StringAssert.Contains(path.ConnectOutcome, "403");
+        Assert.AreEqual("Unknown", path.Decide(false, true));
+        Assert.AreNotEqual("Accepted", Program.ConnectStatus("HTTP/1.1 2000"));
+        path.ConnectOutcome = Program.ConnectStatus("HTTP/1.1 200 Connection established");
+        path.ConnectAccepted = path.ConnectOutcome == "Accepted";
+        Assert.AreEqual("Confirmed proxy", path.Decide(false, true));
+    }
+
     [TestMethod]
     public void RouteSweepKeepsTransportBoundariesAndFindsPartialCapture()
     {
@@ -46,6 +136,8 @@ public sealed class RdpPathTests
         path.Route = "Unknown";
         Assert.AreEqual("Unknown", path.Decide(true, false));
         path.Proxy = "http://localhost:1234";
+        Assert.AreEqual("Unknown", path.Decide(false, true), "The scanner and Windows disagree.");
+        path.SystemProxy = path.WinHttp = path.Proxy;
         Assert.AreEqual("Likely tunnelled", path.Decide(false, true));
         path.ConnectAccepted = true;
         Assert.AreEqual("Confirmed proxy", path.Decide(false, true));

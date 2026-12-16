@@ -202,8 +202,8 @@ const ALL_TESTS = [
         category: 'udp', source: 'local'
     },
     {
-        id: 'L-UDP-06', name: 'TURN TLS Inspection',
-        description: 'Checks for TLS interception on TURN relay connections (requires Local Scanner)',
+        id: 'L-UDP-06', name: 'Relay hostname TLS (TCP 443)',
+        description: 'Separate certificate check on TCP 443. Does not test TURN UDP 3478.',
         category: 'udp', source: 'local'
     },
     {

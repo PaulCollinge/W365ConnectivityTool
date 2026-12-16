@@ -89,6 +89,29 @@ test('main: report physical routes and matching egress without claiming session 
     assert.equal(tcp.warning, false);
 });
 
+test('main: steering evidence explains an inconclusive result instead of implying bypass', () => {
+    const map = createMap('');
+    for (const [fields, message] of [
+        [{ tlsCheck: { assessment: 'Certificate needs review' } }, /certificate needs review/],
+        [{ dnsCheck: { indicator: 'GSA' } }, /possible steering via GSA/],
+        [{ connectOutcome: 'Authentication required (407)' }, /407/],
+        [{ ipCoverage: 'IPv6 only: route not assessed.' }, /IPv6/]
+    ]) {
+        const [row] = map.paths({ 'C-TCP-07': { status: 'Info', pathEvidence: {
+            verdict: 'Unknown', route: 'Physical', proxy: 'Direct', ...fields
+        }}});
+        assert.match(row.text, message);
+        assert.equal(row.direct, false);
+    }
+});
+
+test('main: a relay hostname TLS warning does not indicate inspection of UDP', () => {
+    const findings = createMap('').analyse([{ id: 'L-UDP-06', status: 'Warning', resultValue: 'Timeout' }]);
+    assert.equal(findings.length, 1);
+    assert.equal(findings[0].severity, 'info');
+    assert.match(findings[0].title, /TCP 443/);
+});
+
 test('main: inconclusive routing is neither an all-clear nor a routing fault', () => {
     const findings = createMap('').analyse([
         { id: 'L-UDP-07', status: 'Info', pathEvidence: { verdict: 'Unknown' }, resultValue: 'No route' },

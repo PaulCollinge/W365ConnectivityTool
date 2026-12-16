@@ -795,6 +795,8 @@ partial class Program
     {
         var result = await RunSingleTestToResult(test);
         if (test.Id is "L-TCP-04" or "C-TCP-04") _gatewayProbe = result.GatewayProbe;
+        if (test.Id is "L-TCP-05" or "C-TCP-05") _gatewayDns = result.GatewayDns;
+        if (test.Id is "L-TCP-06" or "C-TCP-06") _gatewayTls = result.GatewayTls;
         if (test.Id is "L-TCP-07" or "C-TCP-07") _gatewayPath = result;
         if (test.Id is "L-UDP-07" or "C-UDP-07") _relayPath = result;
         if (test.Id is "L-UDP-03" or "C-UDP-03") _turnProbe = result.TurnProbe;
@@ -1515,7 +1517,7 @@ partial class Program
             new("L-UDP-03", "TURN Relay Reachability (UDP 3478)", "Tests UDP to TURN relay", "udp", RunTurnRelay),
             new("L-UDP-04", "TURN Relay Location", "Geolocates the TURN relay server", "udp", RunTurnRelayLocation),
             new("L-UDP-05", "STUN NAT Type Detection", "Two-server STUN test for NAT type and Shortpath readiness", "udp", RunStunNatType),
-            new("L-UDP-06", "TURN TLS Inspection", "Checks TLS on TURN relay", "udp", RunTurnTlsInspection),
+            new("L-UDP-06", "Relay hostname TLS (TCP 443)", "Separate certificate check, not TURN UDP 3478", "udp", RunTurnTlsInspection),
             new("L-UDP-07", "TURN Proxy/VPN Detection", "Detects UDP-blocking proxy/VPN", "udp", RunTurnProxyVpn),
 
             // ── Live Connection Diagnostics ──
@@ -3884,9 +3886,9 @@ partial class Program
                     using var cts = new CancellationTokenSource(5000);
                     await tcp.ConnectAsync(discoveredGateway, 443, cts.Token);
                     sw.Stop();
-                    if (tcp.Client.RemoteEndPoint is IPEndPoint remote &&
-                        (remote.Address.AddressFamily == AddressFamily.InterNetwork || remote.Address.IsIPv4MappedToIPv6))
-                        result.GatewayProbe = new(discoveredGateway, remote.Address.MapToIPv4(), sw.ElapsedMilliseconds);
+                    if (tcp.Client.RemoteEndPoint is IPEndPoint remote)
+                        result.GatewayProbe = new(discoveredGateway, remote.Address.IsIPv4MappedToIPv6
+                            ? remote.Address.MapToIPv4() : remote.Address, sw.ElapsedMilliseconds);
                     sb.AppendLine($"    ✓ TCP connected in {sw.ElapsedMilliseconds}ms");
 
                     var sw2 = Stopwatch.StartNew();
@@ -4388,8 +4390,8 @@ partial class Program
 
                 if (afdGsa != null)
                 {
-                    sb.AppendLine($"\n⚠ Routing: {afdGsa}");
-                    issues.Add($"AFD CNAME chain routed via {afdGsa}");
+                    sb.AppendLine($"\n⚠ Possible DNS steering: {afdGsa}");
+                    issues.Add($"AFD DNS contains a possible steering indicator: {afdGsa}");
                 }
 
                 bool isPrivateLink = ips.Any(ip => IsPrivateIp(ip));
@@ -4417,6 +4419,7 @@ partial class Program
                     var (gwChain, gwGsa) = await ResolveDnsCnameChainAsync(gwHost);
 
                     var gwIps = await Dns.GetHostAddressesAsync(gwHost);
+                    result.GatewayDns = new(gwHost, gwGsa, gwIps.Select(ip => ip.ToString()).ToArray());
                     var gwIpStr = string.Join(", ", gwIps.Select(i => i.ToString()));
                     sb.AppendLine($"Resolved IPs: {gwIpStr}");
 
@@ -4438,8 +4441,8 @@ partial class Program
 
                     if (gwGsa != null)
                     {
-                        sb.AppendLine($"\n⚠ Routing: {gwGsa}");
-                        issues.Add($"Gateway CNAME chain routed via {gwGsa}");
+                        sb.AppendLine($"\n⚠ Possible DNS steering: {gwGsa}");
+                        issues.Add($"Gateway DNS contains a possible steering indicator: {gwGsa}");
                     }
 
                     // Extract region from FQDN
@@ -4490,7 +4493,7 @@ partial class Program
 
     /// <summary>
     /// Known root CA thumbprints used by Microsoft Azure TLS certificates.
-    /// If the chain terminates at a root NOT in this set, TLS inspection is occurring.
+    /// A root outside this list needs review; the list can lag certificate rotations.
     /// </summary>
     static readonly HashSet<string> KnownMicrosoftRootCaThumbprints = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -4542,8 +4545,10 @@ partial class Program
             await tcp.ConnectAsync(host, port, connectCts.Token);
 
             X509Certificate2? leafCert = null;
+            var policyErrors = SslPolicyErrors.None;
             using var ssl = new SslStream(tcp.GetStream(), false, (sender, cert, chain, errors) =>
             {
+                policyErrors = errors;
                 if (cert is X509Certificate2 x509)
                 {
                     leafCert = new X509Certificate2(x509); // clone to use after callback
@@ -4593,7 +4598,7 @@ partial class Program
                         ? $"Root CA '{rootCert.Subject}' (thumbprint {rootCert.Thumbprint}) is not a known Microsoft/DigiCert CA"
                         : $"Chain does not terminate at a trusted root — leaf issuer: {leafCert.Issuer}";
                     sb.AppendLine($"\n⚠ {interceptReason}");
-                    sb.AppendLine("This indicates TLS inspection by a proxy, firewall, SWG, or network emulator.");
+                    sb.AppendLine("An unfamiliar chain may indicate inspection or a certificate change. Verify the issuer.");
                     sb.AppendLine("W365 Direct Stream gateway connections MUST NOT be TLS-inspected.");
                 }
                 else if (isPrivateLink)
@@ -4601,12 +4606,21 @@ partial class Program
                     sb.AppendLine("\nℹ Private Link certificate detected — this is a legitimate non-standard chain.");
                 }
 
+                if (policyErrors != SslPolicyErrors.None)
+                {
+                    intercepted = true;
+                    interceptReason = $"Certificate validation: {policyErrors}";
+                }
+                if (gwHost != null)
+                    result.GatewayTls = new(gwHost, (tcp.Client.RemoteEndPoint as IPEndPoint)?.Address.ToString(),
+                        leafCert.Issuer, intercepted ? "Certificate needs review" : isPrivateLink ? "Private Link" : "Expected chain");
                 leafCert.Dispose();
             }
+            else throw new System.Security.Authentication.AuthenticationException("Gateway did not present a certificate.");
 
             result.ResultValue = intercepted
-                ? $"TLS inspection detected — {interceptReason}"
-                : $"None — certificates direct from Microsoft";
+                ? $"Certificate needs review — {interceptReason}"
+                : $"No sign of TLS inspection on {host}";
             result.Status = intercepted ? "Warning" : "Passed";
             result.DetailedInfo = sb.ToString().Trim();
             if (intercepted)
@@ -4671,7 +4685,7 @@ partial class Program
     /// Resolves DNS CNAME chain for a hostname using .NET DNS APIs, returning the chain and routing flags.
     /// Uses Dns.GetHostEntryAsync to walk the CNAME chain without spawning external processes.
     /// </summary>
-    static async Task<(List<string> chain, string? gsaIndicator)> ResolveDnsCnameChainAsync(string host)
+    static async Task<(List<string> chain, string? gsaIndicator)> ResolveDnsCnameChainAsync(string host, bool optional = false)
     {
         var chain = new List<string>();
         string? gsaIndicator = null;
@@ -4703,10 +4717,17 @@ partial class Program
                         break;
                     }
                 }
-                catch { break; }
+                catch (Exception ex) when (optional && ex is (SocketException or OperationCanceledException))
+                {
+                    Console.WriteLine($"Traceroute: DNS chain lookup failed for {current}: {ex.Message}");
+                    break;
+                }
             }
         }
-        catch { /* DNS resolution not available */ }
+        catch (Exception ex) when (ex is SocketException or OperationCanceledException)
+        {
+            throw new InvalidOperationException($"DNS chain lookup failed for {host}: {ex.Message}", ex);
+        }
 
         // Check chain for GSA/Entra Private Access / SASE indicators
         var chainStr = string.Join(" ", chain).ToLowerInvariant();
@@ -4762,7 +4783,7 @@ partial class Program
                 sb.AppendLine($"║  Target:     {host}");
 
                 // DNS CNAME chain analysis — detect GSA/SASE routing
-                var (cnameChain, gsaIndicator) = await ResolveDnsCnameChainAsync(host);
+                var (cnameChain, gsaIndicator) = await ResolveDnsCnameChainAsync(host, optional: true);
                 if (cnameChain.Count > 0)
                 {
                     sb.AppendLine($"║  DNS Chain:  {host}");
@@ -4771,8 +4792,7 @@ partial class Program
                 }
                 if (gsaIndicator != null)
                 {
-                    sb.AppendLine($"║  ⚠ Routed via: {gsaIndicator}");
-                    sb.AppendLine($"║    Traffic is NOT going direct — routed through a security proxy");
+                    sb.AppendLine($"║  ⚠ DNS suggests possible steering via {gsaIndicator}. Verify the actual path.");
                 }
 
                 IPAddress? targetIp;
@@ -4996,7 +5016,7 @@ partial class Program
     /// This is the only way to know a declared proxy can actually reach the
     /// RDP gateway — firewalls and ACLs frequently block specific destinations.
     /// </summary>
-    static async Task<(bool Ok, string Message)> ProbeProxyConnectAsync(
+    static async Task<string> ProbeProxyConnectAsync(
         Uri proxy, string targetHost, int targetPort, TimeSpan timeout)
     {
         try
@@ -5011,26 +5031,28 @@ partial class Program
             var bytes = Encoding.ASCII.GetBytes(req);
             await stream.WriteAsync(bytes, cts.Token);
 
-            // Read status line + headers (up to 4 KB)
             var buf = new byte[4096];
-            int read = await stream.ReadAsync(buf, cts.Token);
-            if (read <= 0) return (false, "✗ Proxy closed connection without responding");
-            var resp = Encoding.ASCII.GetString(buf, 0, read);
-            var firstLine = resp.Split('\n')[0].Trim();
-
-            // HTTP/1.1 200 Connection Established = success (any 2xx technically)
-            if (System.Text.RegularExpressions.Regex.IsMatch(firstLine, @"^HTTP/1\.[01]\s+2\d\d"))
-                return (true, $"✓ Proxy CONNECT accepted → {targetHost}:{targetPort} ({firstLine})");
-            return (false, $"✗ Proxy rejected CONNECT: {firstLine}");
+            int used = 0;
+            while (used < buf.Length)
+            {
+                int read = await stream.ReadAsync(buf.AsMemory(used), cts.Token);
+                if (read == 0) return "Connection closed before status";
+                int end = Array.IndexOf(buf, (byte)'\n', used, read);
+                if (end >= 0) return ConnectStatus(Encoding.ASCII.GetString(buf, 0, end).TrimEnd('\r'));
+                used += read;
+            }
+            return "Invalid HTTP response";
         }
         catch (OperationCanceledException)
         {
-            return (false, $"✗ Proxy CONNECT to {targetHost}:{targetPort} timed out after {timeout.TotalSeconds:0}s");
+            return "Timed out";
         }
-        catch (Exception ex)
+        catch (SocketException ex)
         {
-            return (false, $"✗ Proxy CONNECT failed: {ex.GetType().Name}: {ex.Message}");
+            return ex.SocketErrorCode == SocketError.ConnectionRefused ? "Connection refused" :
+                ex.SocketErrorCode == SocketError.TimedOut ? "Timed out" : $"Socket error: {ex.SocketErrorCode}";
         }
+        catch (IOException ex) { return $"Transport error: {ex.Message}"; }
     }
 
     // ── Network-stack agents (VPN / SWG / proxy / endpoint-security) ──
@@ -5370,23 +5392,27 @@ partial class Program
             // responds. Only report a block if EVERY resolved relay IP fails.
             var relayIps = new List<IPAddress>();
             var seenIps = new HashSet<IPAddress>();
+            bool hasIPv6 = false;
+            string? dnsError = null;
             for (int i = 0; i < 6 && relayIps.Count < 4; i++)
             {
                 try
                 {
                     var addrs = await Dns.GetHostAddressesAsync(host);
+                    hasIPv6 |= addrs.Any(a => a.AddressFamily == AddressFamily.InterNetworkV6);
                     foreach (var a in addrs.Where(a => a.AddressFamily == AddressFamily.InterNetwork))
                         if (seenIps.Add(a)) relayIps.Add(a);
                 }
-                catch { }
+                catch (SocketException ex) { dnsError = ex.Message; }
                 if (relayIps.Count >= 2) break;
                 await Task.Delay(200); // Brief pause to allow DNS round-robin rotation
             }
 
             if (relayIps.Count == 0)
             {
-                result.Status = "Failed";
-                result.ResultValue = $"Could not resolve {host}";
+                result.Status = hasIPv6 ? "Warning" : "Failed";
+                result.ResultValue = hasIPv6 ? "Only IPv6 relay addresses returned. UDP probe not run."
+                    : $"Could not resolve {host}: {dnsError ?? "No addresses returned"}";
                 return result;
             }
 
@@ -5450,8 +5476,8 @@ partial class Program
             else
             {
                 result.Status = "Failed";
-                result.ResultValue = $"UDP 3478 blocked to all {relayIps.Count} TURN relay IP(s) tried (Direct Stream Shortpath will not work)";
-                result.DetailedInfo = $"Host: {host}\nPort: {port}\n\nProbed every resolved relay IP in the required TURN range (51.5.0.0/16) and none responded to a STUN binding request, so outbound UDP 3478 is blocked by a firewall, VPN, or SWG:\n{string.Join("\n", triedNotes)}\n\nImpact: Direct Stream Shortpath (the low-latency UDP transport) cannot be established. Direct Stream will fall back to TCP over the gateway (port 443) so a session can still be made, but the experience is significantly degraded — higher latency, poor resilience to packet loss, and choppy video/scrolling. For a good W365 experience, UDP 3478 must be open.\n\nFix: allow outbound UDP 3478 to the AVD TURN range (51.5.0.0/16) through all firewalls and network security appliances.";
+                result.ResultValue = $"No valid UDP 3478 response from {relayIps.Count} TURN relay IP(s) tested";
+                result.DetailedInfo = $"Host: {host}\nPort: {port}\n\n{string.Join("\n", triedNotes)}\n\nThe probe cannot identify the cause. Check outbound UDP 3478 to 51.5.0.0/16 and retry. If no UDP path succeeds, the session may use Gateway TCP instead.";
                 result.RemediationUrl = "https://learn.microsoft.com/azure/virtual-desktop/rdp-shortpath?tabs=managed-networks";
             }
         }
@@ -6183,10 +6209,10 @@ partial class Program
 
     static async Task<TestResult> RunTurnTlsInspection()
     {
-        var result = new TestResult { Id = "L-UDP-06", Name = "TURN TLS Inspection", Category = "udp" };
+        var result = new TestResult { Id = "L-UDP-06", Name = "Relay hostname TLS (TCP 443)", Category = "udp" };
         try
         {
-            // Test TLS to TURN relay over TCP 443 (TURN-TLS fallback)
+            // This separate TCP check provides no evidence about UDP forwarding.
             var host = "world.relay.avd.microsoft.com";
             using var tcp = new TcpClient();
             var connectTask = tcp.ConnectAsync(host, 443);
@@ -6219,14 +6245,14 @@ partial class Program
 
             using var turnTlsCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = host }, turnTlsCts.Token);
-            result.ResultValue = intercepted ? "TLS inspection detected on TURN relay" : "No TLS inspection on TURN relay";
-            result.Status = intercepted ? "Warning" : "Passed";
+            result.ResultValue = intercepted ? "Unfamiliar issuer on relay hostname (TCP 443)" : "Expected issuer on relay hostname (TCP 443)";
+            result.Status = intercepted ? "Warning" : "Info";
             result.DetailedInfo = sb.ToString().Trim();
         }
         catch (Exception ex)
         {
             result.Status = "Warning";
-            result.ResultValue = $"Could not test TURN TLS: {ex.Message}";
+            result.ResultValue = $"Could not test relay hostname TLS on TCP 443: {ex.Message}";
             result.DetailedInfo = "TURN relay TCP 443 may not be available. This is normal if only UDP 3478 is used.";
         }
         return result;
@@ -10817,6 +10843,8 @@ class TestResult
     public PathEvidence? PathEvidence { get; set; }
     [JsonIgnore] internal TurnObservation? TurnProbe { get; set; }
     [JsonIgnore] internal GatewayObservation? GatewayProbe { get; set; }
+    [JsonIgnore] internal GatewayDns? GatewayDns { get; set; }
+    [JsonIgnore] internal GatewayTls? GatewayTls { get; set; }
 
     [JsonPropertyName("id")]
     public string Id { get; set; } = string.Empty;

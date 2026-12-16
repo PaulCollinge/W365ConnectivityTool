@@ -12,6 +12,8 @@ namespace W365LocalScanner;
 
 internal record GatewayObservation(string Host, IPAddress Address, long RttMs);
 internal record TurnObservation(IPAddress Relay, IPAddress? Source, long RttMs);
+internal record GatewayDns(string Host, string? Indicator, string[] Addresses);
+internal record GatewayTls(string Host, string? Address, string? Issuer, string Assessment);
 internal record PathRoute(string Destination, string Kind, string Adapter, uint InterfaceIndex, string NextHop);
 internal record LiveGateway(string Process, int Pid, string Local, string Remote, string Adapter, bool Vpn,
     string Kind = "Gateway", string? Listener = null);
@@ -29,6 +31,12 @@ internal sealed class PathEvidence
     public string? WinHttp { get; set; }
     public string? SystemProxy { get; set; }
     public bool? ConnectAccepted { get; set; }
+    public string? ConnectOutcome { get; set; }
+    public string? AutoProxy { get; set; }
+    public string? IpCoverage { get; set; }
+    public GatewayDns? DnsCheck { get; set; }
+    public GatewayTls? TlsCheck { get; set; }
+    public string? EgressContext { get; set; }
     public bool Incomplete { get; set; }
     public Egress? Https { get; set; }
     public Egress? Turn { get; set; }
@@ -36,6 +44,22 @@ internal sealed class PathEvidence
     public List<LiveGateway> Live { get; set; } = [];
     public List<string> Components { get; } = [];
     public List<string> Notes { get; } = [];
+
+    internal void AttachGatewayChecks(GatewayDns? dns, GatewayTls? tls)
+    {
+        if (Host == null) return;
+        if (dns != null && Host.Equals(dns.Host, StringComparison.OrdinalIgnoreCase)) DnsCheck = dns;
+        if (tls != null && Host.Equals(tls.Host, StringComparison.OrdinalIgnoreCase)) TlsCheck = tls;
+        if (TlsCheck == null || DnsCheck == null)
+        {
+            Incomplete = true;
+            Notes.Add("A matching Gateway DNS or certificate check was unavailable.");
+        }
+        if (DnsCheck?.Indicator != null)
+            Notes.Add($"Gateway DNS suggests steering via {DnsCheck.Indicator}. This does not establish forwarding.");
+        if (TlsCheck != null && TlsCheck.Assessment != "Expected chain")
+            Notes.Add($"Gateway TLS: {TlsCheck.Assessment}. Check certificate and inspection policy.");
+    }
 
     internal string Decide(bool udp, bool targetKnown)
     {
@@ -50,10 +74,13 @@ internal sealed class PathEvidence
         if (udp && (Turn?.Classification is "Conflicting" or "Invalid CIDR configuration" ||
             (Route == "VPN" && Turn?.Classification == "Direct"))) return "Conflicting evidence";
         if (Endpoint == null || RttMs == null) return Route == "VPN" ? "VPN route selected" : "Unknown";
+        if (!udp && Route != "VPN" && (ConnectOutcome != null ||
+            (Proxy is not (null or "Unknown" or "Direct") && (SystemProxy == "Direct" || WinHttp == "Direct" || AutoProxy == "Direct"))))
+            return "Unknown";
         if (Route == "VPN" || (!udp && Proxy is not (null or "Direct" or "Unknown")))
             return "Likely tunnelled";
         if (udp && Turn?.Classification == "VPN/SWG") return "Likely tunnelled";
-        if (Route != "Physical" || Incomplete) return "Unknown";
+        if (Route is not ("Physical" or "Cellular" or "VM guest") || Incomplete) return "Unknown";
         if (udp)
         {
             if (Turn?.Classification == "Direct") return "Appears direct";
@@ -62,7 +89,8 @@ internal sealed class PathEvidence
                  Https.Classification == "ISP" && Https.Address == Turn.Address)) return "Appears direct";
             return "Unknown";
         }
-        if (Proxy != "Direct" || SystemProxy != "Direct" || WinHttp != "Direct" ||
+        if (DnsCheck?.Indicator != null || TlsCheck is { Assessment: not "Expected chain" } ||
+            Proxy != "Direct" || SystemProxy != "Direct" || WinHttp != "Direct" || AutoProxy is not (null or "Direct" or "No WPAD configuration found") ||
             Live.Any(x => x.Adapter == "Unknown" || x.Kind != "Gateway")) return "Unknown";
         return "Appears direct";
     }
@@ -71,6 +99,12 @@ internal sealed class PathEvidence
     {
         var lines = new List<string> { $"Target: {Host ?? "not discovered"}; local routes: {Route}" };
         if (Endpoint != null) lines.Add($"Tested endpoint: {Endpoint}; response: {RttMs} ms");
+        if (IpCoverage != null) lines.Add(IpCoverage);
+        if (DnsCheck != null) lines.Add($"Gateway DNS (Windows): {string.Join(", ", DnsCheck.Addresses)}");
+        if (TlsCheck != null) lines.Add($"TLS: {TlsCheck.Host} ({TlsCheck.Address}), {TlsCheck.Assessment}, issuer: {TlsCheck.Issuer}");
+        if (AutoProxy != null) lines.Add($"WinHTTP automatic proxy: {AutoProxy}");
+        if (ConnectOutcome != null) lines.Add($"Proxy CONNECT: {ConnectOutcome}");
+        if (EgressContext != null) lines.Add(EgressContext);
         if (Proxy != null)
             lines.Add($"Gateway proxy decisions - scanner: {Proxy}; user/PAC: {SystemProxy}; machine WinHTTP: {WinHttp}");
         lines.AddRange(Routes.Select(x => $"{x.Destination}: {x.Kind}, {x.Adapter} (interface {x.InterfaceIndex}, next hop {x.NextHop})"));
@@ -89,6 +123,8 @@ partial class Program
     static TestResult? _gatewayPath, _relayPath;
     static TurnObservation? _turnProbe;
     static GatewayObservation? _gatewayProbe;
+    static GatewayDns? _gatewayDns;
+    static GatewayTls? _gatewayTls;
     const string RelayName = "world.relay.avd.microsoft.com";
 
     static Task<TestResult> RunProxyVpnDetection() => AssessPath(false);
@@ -121,9 +157,10 @@ partial class Program
         path.Host = udp ? RelayName : (await DiscoverRdpGatewayFromAfd()).host;
         var targets = new HashSet<IPAddress>();
         var tested = udp ? _turnProbe?.Relay : _gatewayProbe?.Host == path.Host ? _gatewayProbe?.Address : null;
+        bool ipv6 = tested?.AddressFamily == AddressFamily.InterNetworkV6;
         if (tested != null)
         {
-            targets.Add(tested);
+            if (!ipv6) targets.Add(tested);
             path.Endpoint = tested.ToString();
             path.RttMs = udp ? _turnProbe?.RttMs : _gatewayProbe?.RttMs;
         }
@@ -132,8 +169,11 @@ partial class Program
             try
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                foreach (var ip in await Dns.GetHostAddressesAsync(path.Host, AddressFamily.InterNetwork, timeout.Token))
-                    targets.Add(ip);
+                foreach (var ip in await Dns.GetHostAddressesAsync(path.Host, timeout.Token))
+                {
+                    if (ip.AddressFamily == AddressFamily.InterNetwork) targets.Add(ip);
+                    else if (ip.AddressFamily == AddressFamily.InterNetworkV6) ipv6 = true;
+                }
             }
             catch (Exception ex) when (ex is SocketException or OperationCanceledException)
             {
@@ -141,10 +181,15 @@ partial class Program
                 path.Notes.Add($"DNS lookup unavailable: {ex.Message}");
             }
         }
-        var targetKnown = targets.Count > 0 && targets.All(ip => InRange(ip, udp) ||
+        SetIpCoverage(path, ipv6, targets.Count > 0);
+        var targetKnown = tested?.AddressFamily != AddressFamily.InterNetworkV6 && targets.Count > 0 && targets.All(ip => InRange(ip, udp) ||
             (!udp && !InRange(ip, true) && LookupWvdRegionFromServiceTags(ip) != null));
         if (!targetKnown) path.Notes.Add("Missing or unexpected DNS answer. Check Private Link and service ranges before attributing DNS rewriting.");
-        if (!udp && path.Host != null) await InspectProxy(path, new Uri($"https://{path.Host}"));
+        if (!udp && path.Host != null)
+        {
+            path.AttachGatewayChecks(_gatewayDns, _gatewayTls);
+            await InspectProxy(path, new Uri($"https://{path.Host}"));
+        }
         try
         {
             var adapters = ActiveInterfaces();
@@ -223,13 +268,44 @@ partial class Program
             address.ToString(), row.dwForwardIfIndex);
     }
 
+    internal static void SetIpCoverage(PathEvidence path, bool ipv6, bool ipv4)
+    {
+        path.IpCoverage = ipv6
+            ? (ipv4 ? "Dual stack: IPv4 routes only. IPv6 not assessed." : "IPv6 only: route not assessed.")
+            : ipv4 ? "IPv4 routes only" : "No address resolved";
+        path.Incomplete |= ipv6;
+    }
+
+    internal static string InterfaceKind(NetworkInterfaceType type, string description, bool vpn, string? device)
+    {
+        if (vpn) return "VPN";
+        if (type is NetworkInterfaceType.Wwanpp or NetworkInterfaceType.Wwanpp2) return "Cellular";
+        if (type is not (NetworkInterfaceType.Ethernet or NetworkInterfaceType.Wireless80211)) return "Unknown";
+        if (Regex.IsMatch(description, "virtual|hyper-v|vmware|vEthernet|vmxnet", RegexOptions.IgnoreCase))
+            return device != null && Regex.IsMatch(device,
+                @"^(VMBUS\\\{?F8615163-DF3E-46C5-913F-F2D2F965ED0E|PCI\\VEN_15AD&DEV_(07B0|0720))",
+                RegexOptions.IgnoreCase) ? "VM guest" : "Unknown";
+        return "Physical";
+    }
+
     static PathRoute DescribeRoute(string target, RouteEntry? route, Dictionary<uint, NetworkInterface> adapters, HashSet<string> vpn)
     {
         if (route is not { } r || !adapters.TryGetValue(r.index, out var n))
             return new(target, "Unknown", "Unknown", route?.index ?? 0, route?.gateway ?? "Unknown");
-        var kind = vpn.Contains(n.Id) ? "VPN" :
-            n.NetworkInterfaceType is NetworkInterfaceType.Ethernet or NetworkInterfaceType.Wireless80211 &&
-            !Regex.IsMatch(n.Description, "virtual|hyper-v|vmware|vEthernet", RegexOptions.IgnoreCase) ? "Physical" : "Unknown";
+        var kind = InterfaceKind(n.NetworkInterfaceType, n.Description, vpn.Contains(n.Id), null);
+        if (kind == "Unknown" && n.NetworkInterfaceType == NetworkInterfaceType.Ethernet)
+        {
+            var key = $@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Network\{{4D36E972-E325-11CE-BFC1-08002BE10318}}\{n.Id}\Connection";
+            try
+            {
+                var device = Microsoft.Win32.Registry.GetValue(key, "PnpInstanceID", null) as string;
+                kind = InterfaceKind(n.NetworkInterfaceType, n.Description, false, device);
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+            {
+                Console.WriteLine($"Unable to identify guest adapter {n.Name}: {ex.Message}");
+            }
+        }
         return new(target, kind, n.Name, r.index, r.gateway);
     }
 
@@ -275,8 +351,11 @@ partial class Program
         var tunnel = configured || Regex.IsMatch(owner ?? "", @"\b(AS22616|Zscaler|Palo Alto Networks|Prisma Access|Netskope|iboss|Forcepoint)\b", RegexOptions.IgnoreCase);
         if (direct || tunnel) return direct && tunnel ? "Conflicting" : direct ? "Direct" : "VPN/SWG";
         // Access-provider ownership supports a probe assessment, not a claim about a subscriber or application.
-        return Regex.IsMatch(owner ?? "", @"\b(AS5089|Virgin Media|Comcast Cable|Charter Communications|British Telecommunications|Sky UK|Verizon Fios|Deutsche Telekom)\b",
-            RegexOptions.IgnoreCase) ? "ISP" : "Unknown";
+        if (Regex.IsMatch(owner ?? "", @"\b(AS5089|Virgin Media|Comcast Cable|Charter Communications|British Telecommunications|Sky UK|Verizon Fios|Deutsche Telekom)\b",
+            RegexOptions.IgnoreCase)) return "ISP";
+        if (Regex.IsMatch(owner ?? "", @"\b(AS8075|AS12076|AS8068|Microsoft Azure)\b", RegexOptions.IgnoreCase)) return "Microsoft network";
+        return Regex.IsMatch(owner ?? "", @"\b(AS16509|AS396982|Amazon Web Services|Google Cloud)\b",
+            RegexOptions.IgnoreCase) ? "Cloud hosting" : "Unknown";
     }
 
     static readonly IPNetwork[] NonPublicRanges = new[] {
@@ -327,6 +406,14 @@ partial class Program
             return;
         }
         path.Turn = await Observe(source);
+        path.EgressContext = path.Turn?.Classification switch
+        {
+            "Microsoft network" when _isCloudPcMode => "A Microsoft exit is common on Cloud PCs. Confirm the expected Azure egress range; ownership alone cannot verify bypass.",
+            "Microsoft network" or "Cloud hosting" => "A cloud network owns this exit. It may also host a security service.",
+            "Unknown" => "The exit is not classified. Compare it with your network team's known direct and tunnel ranges.",
+            "Direct" => "The TURN probe used a configured direct exit range.",
+            _ => null
+        };
         if (path.Https != null)
             path.Notes.Add((path.Https.Address == path.Turn?.Address ? "Same" : "Different") +
                 " HTTPS and UDP addresses. NAT pools and shared egress can obscure routing. HTTPS is not gateway egress.");

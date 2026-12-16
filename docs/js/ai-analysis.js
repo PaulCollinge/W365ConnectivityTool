@@ -600,16 +600,14 @@ function runAnalysisEngine(results) {
 
     // ── 5. TLS inspection ──
     const tls = r('L-TCP-06');
-    if (tls && tls.status !== 'Passed' && tls.status !== 'Skipped') {
-        findings.push(finding(SEV.CRITICAL, 'TLS inspection detected',
-            `A TLS-intercepting proxy (SSL inspection / MITM) is modifying the certificate chain for Windows 365 gateway connections. ${tls.resultValue}`,
-            'Windows 365 Direct Stream traffic must not be TLS-inspected. Add *.wvd.microsoft.com, *.infra.windows365.microsoft.com, and turn.azure.com to your proxy\'s SSL bypass list. See https://learn.microsoft.com/windows-365/enterprise/requirements-network'));
+    if (tls && ['Warning', 'Failed', 'Error'].includes(tls.status)) {
+        findings.push(finding(SEV.WARNING, 'Review the Gateway certificate check', tls.resultValue,
+            'Verify the issuer and certificate chain before attributing the result to TLS inspection.'));
     }
-    const tlsUdp = r('L-UDP-06');
-    if (tlsUdp && tlsUdp.status !== 'Passed' && tlsUdp.status !== 'Skipped') {
-        findings.push(finding(SEV.CRITICAL, 'TLS inspection on TURN relay',
-            `TURN relay traffic (UDP 3478) is being TLS-inspected. ${tlsUdp.resultValue}`,
-            'Add turn.azure.com to your proxy\'s SSL bypass / certificate pinning exception list.'));
+    const relayTls = r('L-UDP-06');
+    if (relayTls && ['Warning', 'Failed', 'Error'].includes(relayTls.status)) {
+        findings.push(finding(SEV.INFO, 'Relay hostname certificate check (TCP 443)', relayTls.resultValue,
+            'This optional TCP check cannot determine how TURN UDP 3478 is routed.'));
     }
     const tlsRdp = r('25');
     if (tlsRdp && tlsRdp.status !== 'Passed' && tlsRdp.status !== 'Skipped') {
@@ -684,9 +682,9 @@ function runAnalysisEngine(results) {
     if (nat && !isSatellite) {
         const val = (nat.resultValue || '').toLowerCase();
         if (val.includes('multiple egress paths') || val.includes('split egress')) {
-            findings.push(finding(SEV.INFO, 'Multiple network egress paths (SWG/ZTNA)',
-                'A Secure Web Gateway / ZTNA agent (e.g. Microsoft Global Secure Access) is forwarding some Azure traffic through its tunnel while W365 traffic egresses directly via the ISP. The two STUN servers returned different reflexive IPs because they reached the internet via two different paths — this is NOT Symmetric NAT.',
-                'No action required. The W365 TURN/Direct Stream ranges are correctly excluded from the SWG forwarding profile (best practice). TURN reachability (L-UDP-03) confirms the UDP path is healthy.'));
+            findings.push(finding(SEV.INFO, 'Different public IPs',
+                'The STUN probes saw different addresses. NAT pools or traffic steering can cause this.',
+                'Check the Gateway and TURN results independently. Address differences do not verify bypass.'));
         } else if (val.includes('symmetric')) {
             findings.push(finding(SEV.INFO, 'Symmetric NAT (Standard Enterprise Security)',
                 'Your network uses Symmetric NAT, which is typical for enterprise environments and provides strong security. Windows 365 will use TURN relay for reliable UDP connectivity.',
@@ -711,9 +709,9 @@ function runAnalysisEngine(results) {
     const turnUnreachable = turn && (turn.status === 'Failed' || turn.status === 'Error' ||
         (turn.status === 'Warning' && /unreachable|timed out|timeout|blocked/i.test(turn.resultValue || '')));
     if (turnUnreachable) {
-        findings.push(finding(SEV.CRITICAL, 'Direct Stream Shortpath unavailable — UDP 3478 blocked',
-            `TURN relay on UDP 3478 did not respond, so Direct Stream Shortpath (the low-latency UDP transport) cannot be established. Direct Stream will fall back to TCP over the gateway, so a session can still be made — but the experience is significantly degraded: higher latency, poor resilience to packet loss, and choppy video/scrolling. For a good W365 experience this must be fixed. ${turn.resultValue}`,
-            'Allow outbound UDP 3478 to turn.azure.com / the AVD TURN range (51.5.0.0/16) through all firewalls and network security appliances.'));
+        findings.push(finding(SEV.CRITICAL, 'TURN reachability test failed',
+            `${turn.resultValue} The test cannot establish the cause or the transport selected by a session.`,
+            'Check DNS and outbound UDP 3478 to the AVD TURN range (51.5.0.0/16), then retry.'));
     }
 
     // ── 11. Session latency (Test 18) ──
@@ -990,9 +988,8 @@ function runAnalysisEngine(results) {
     // CPC-2: TLS inspection on Cloud PC outbound
     const cpcTls = r('C-TCP-06');
     if (cpcTls && (cpcTls.status === 'Warning' || cpcTls.status === 'Failed')) {
-        findings.push(finding(SEV.WARNING, 'TLS inspection on Cloud PC',
-            'TLS interception detected on the Cloud PC outbound path. This is not supported for Direct Stream connections and degrades performance.',
-            'Exempt Direct Stream gateway traffic (*.wvd.microsoft.com) from TLS inspection on any proxy/SWG configured on the Cloud PC.'));
+        findings.push(finding(SEV.WARNING, 'Review the Cloud PC Gateway certificate', cpcTls.resultValue,
+            'Check the certificate chain and TLS inspection settings on the host.'));
     }
 
     // CPC-4: DNS hijacking on Cloud PC
@@ -1160,7 +1157,7 @@ function runAnalysisEngine(results) {
     // unrelated TLS handshake failures (port blocks, expired certs, timeouts)
     // as vendor-driven SSL inspection.
     const browserIsp = r('B-LE-02');
-    const tlsTestsAll = [r('L-TCP-06'), r('L-UDP-06'), r('25')].filter(Boolean);
+    const tlsTestsAll = [r('L-TCP-06'), r('C-TCP-06'), r('25')].filter(Boolean);
     const tlsInspected = tlsTestsAll.filter(t => {
         const rv = (t.resultValue || '').toLowerCase();
         return rv.includes('tls inspection detected') || rv.includes('tls-intercept');

@@ -170,6 +170,14 @@ test('main: same-status scans expose adapter, proxy, endpoint, latency and provi
     assert.deepEqual(Array.from(changes, x => x.to), ['Ethernet', 'Ethernet (Physical)', '40.64.144.2', '22 ms', 'proxy', 'Example SWG']);
     assert.equal(context.routingChanges(a, a).length, 0);
     assert.equal(context.routingChanges(a, { ...b, id: 'C-TCP-07' }).length, 0);
+    const changed = context.sanitizePathEvidence({
+        ...a.pathEvidence, verdict: 'Unknown', autoProxy: 'Direct', connectOutcome: 'Forbidden (403)',
+        ipCoverage: 'IPv6 only: route not assessed.', dnsCheck: { addresses: ['::1'], indicator: 'GSA' },
+        tlsCheck: { issuer: 'Example CA', assessment: 'Certificate needs review' }
+    });
+    const evidenceChanges = context.routingChanges(a, { ...a, pathEvidence: changed });
+    for (const value of ['403', 'IPv6', 'GSA', 'Example CA', '::1', 'Direct'])
+        assert.ok(evidenceChanges.some(change => change.to.includes(value)), value);
 });
 
 test('main share link preserves routing verdicts without embedding raw socket objects', async () => {
