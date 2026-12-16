@@ -41,6 +41,18 @@ as a learned pool: normal rotation within that pool is informational, while an
 egress change accompanied by a W365 route or local network environment change
 remains a warning. Client mode continues to warn on every egress-IP change.
 
+## RDP routing evidence
+
+Scanner 1.15 reports gateway TCP 443 and TURN UDP 3478 separately on the client and host. Expand each result for the Windows routes, winning adapters and active components. Session Watch records the endpoint routes and, on clients, established IPv4 gateway sockets owned by recognised RDP processes.
+
+- **VPN adapter match** means a live socket's local address matched an adapter identified by name, description or PPP type. It does not prove where that adapter sends traffic.
+- **Confirmed proxy** means the proxy accepted the scanner's HTTP CONNECT request. The scanner also reports the user proxy/PAC decision, static WinHTTP settings and its own proxy selection separately. A service or Windows App can use different settings.
+- **Likely tunnelled**, **Likely bypassed** and **Mixed routes** describe scanner evidence, not a verified session path. **Unknown** or **Not tested** means there isn't enough evidence to decide. A TURN response describes the probe, not the live UDP session.
+
+Optionally set `W365_DIRECT_CIDRS` and `W365_TUNNEL_CIDRS` in the scanner's environment to known public egress prefixes (comma or semicolon separated, e.g. `203.0.113.0/25;203.0.113.128/25`, using your own addresses). Do not classify shared NAT addresses as direct. UDP needs a matching direct address and a physical route for a likely bypass. Invalid or conflicting ranges cannot establish bypass.
+
+Zscaler and GlobalProtect can forward traffic using application rules or packet filters without changing the Windows route. To verify a session, compare its time, process and destination with the vendor's forwarding logs. Matching or different HTTPS and TURN addresses alone cannot confirm bypass.
+
 ## DNS diagnostics
 
 The map shows **Client DNS** and **Cloud PC DNS** (or **Session Host DNS**)
@@ -67,6 +79,8 @@ gh attestation verify W365LocalScanner.exe --repo PaulCollinge/W365ConnectivityT
 ```
 
 ## Privacy
+
+- The scanner uses the GeoIP providers below to look up the network owner of the public address reported by the TURN probe. Review diagnostics before sharing: they can include IP addresses, proxy hosts, adapter names, process names and PIDs.
 
 - The project operates no backend and collects no first-party telemetry or tracking
 - Scanner and Session Watch results are processed locally and normally passed to the dashboard in URL fragments, which are not sent to GitHub Pages
@@ -120,13 +134,13 @@ W365ConnectivityTool/
 | DNS CNAME Chain | — | ✅ | nslookup + DNS.Resolve |
 | DNS Hijacking Check | — | ✅ | Verifies DNS responses resolve to Azure IPs |
 | TLS Inspection | — | ✅ | SslStream cert validation |
-| Proxy/VPN/SWG Detection | — | ✅ | System proxy, WinHTTP, env, VPN adapters |
+| Proxy/VPN/SWG Detection | — | ✅ | Gateway routes, proxy decisions, CONNECT and live TCP sockets |
 | Gateway Used & Proximity | — | ✅ | GeoIP on gateway IP, distance calc |
 | TURN Relay (UDP 3478) | — | ✅ | UdpClient STUN request |
 | TURN Relay Location | — | ✅ | GeoIP on relay IP |
 | NAT Type (Socket STUN) | — | ✅ | Raw STUN binding |
 | TURN TLS Inspection | — | ✅ | SslStream to relay:443 |
-| TURN Proxy/VPN | — | ✅ | VPN adapter + firewall check |
+| TURN Proxy/VPN | — | ✅ | Relay routes, mapped UDP address, egress ownership and firewall checks |
 
 ## Building
 

@@ -1,0 +1,293 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace W365LocalScanner;
+
+internal record TurnObservation(IPAddress Relay, IPAddress? Source);
+internal record PathRoute(string Destination, string Kind, string Adapter, uint InterfaceIndex, string NextHop);
+internal record LiveGateway(string Process, int Pid, string Local, string Remote, string Adapter, bool Vpn);
+internal record Egress(string Address, string? Organization, string Classification);
+
+internal sealed class PathEvidence
+{
+    public string Scope { get; set; } = "Scanner";
+    public string Verdict { get; set; } = "Unknown";
+    public string Route { get; set; } = "Unknown";
+    public string? Host { get; set; }
+    public string? Proxy { get; set; }
+    public string? WinHttp { get; set; }
+    public string? SystemProxy { get; set; }
+    public bool? ConnectAccepted { get; set; }
+    public bool Incomplete { get; set; }
+    public Egress? Https { get; set; }
+    public Egress? Turn { get; set; }
+    public List<PathRoute> Routes { get; } = [];
+    public List<LiveGateway> Live { get; set; } = [];
+    public List<string> Components { get; } = [];
+    public List<string> Notes { get; } = [];
+
+    internal string Decide(bool udp, bool targetKnown)
+    {
+        if (!udp && Live.Any(x => x.Vpn)) return "VPN adapter match";
+        if (!udp && ConnectAccepted == true) return "Confirmed proxy";
+        if (Route == "VPN" || (!udp && Proxy is not (null or "Direct" or "Unknown")))
+            return "Likely tunnelled";
+        if (Route == "Mixed") return "Mixed routes";
+        if (!targetKnown) return Host == null ? "Not tested" : "Unknown";
+        if (udp && Turn?.Classification == "VPN/SWG") return "Likely tunnelled";
+        if (Route != "Physical") return "Unknown";
+        if (udp)
+            return Turn?.Classification == "Direct" ? "Likely bypassed" : "Unknown";
+        if (Proxy != "Direct" || SystemProxy != "Direct" || WinHttp != "Direct" ||
+            Components.Count > 0 || Live.Any(x => x.Adapter == "Unknown") || Incomplete) return "Unknown";
+        return "Likely bypassed";
+    }
+
+    internal string Describe()
+    {
+        var lines = new List<string> { $"Target: {Host ?? "not discovered"}; local routes: {Route}" };
+        if (Proxy != null)
+            lines.Add($"Gateway proxy decisions - scanner: {Proxy}; user/PAC: {SystemProxy}; machine WinHTTP: {WinHttp}");
+        lines.AddRange(Routes.Select(x => $"{x.Destination}: {x.Kind}, {x.Adapter} (interface {x.InterfaceIndex}, next hop {x.NextHop})"));
+        lines.AddRange(Live.Select(x => $"Live {x.Process} PID {x.Pid}: {x.Local} -> {x.Remote} on {x.Adapter}"));
+        if (Components.Count > 0) lines.Add("Active components: " + string.Join(", ", Components));
+        if (Https != null) lines.Add($"General HTTPS: {Https.Address} ({Https.Organization ?? "owner unavailable"}; {Https.Classification})");
+        if (Turn != null) lines.Add($"UDP 3478 probe: {Turn.Address} ({Turn.Organization ?? "owner unavailable"}; {Turn.Classification})");
+        lines.AddRange(Notes);
+        lines.Add("Scanner probes are not Windows App sessions. Application rules, packet filters and upstream forwarding may change the path.");
+        return string.Join(Environment.NewLine, lines);
+    }
+}
+
+partial class Program
+{
+    static TestResult? _gatewayPath, _relayPath;
+    static TurnObservation? _turnProbe;
+    const string RelayName = "world.relay.avd.microsoft.com";
+
+    static Task<TestResult> RunProxyVpnDetection() => AssessPath(false);
+    static Task<TestResult> RunTurnProxyVpn() => AssessPath(true);
+    static Task<TestResult> RunCloudTrafficRouting() => PathSummary("26", "cloud");
+    static Task<TestResult> RunCpcRdpEgressInAzure() => PathSummary("C-NET-02", "cloudpc-tcp");
+
+    static Task<TestResult> PathSummary(string id, string category)
+    {
+        var tests = new[] { _gatewayPath, _relayPath };
+        return Task.FromResult(new TestResult
+        {
+            Id = id, Name = "RDP path summary", Category = category,
+            Status = tests.Any(t => t?.Status == "Warning") ? "Warning" :
+                tests.All(t => t?.Status == "Passed") ? "Passed" : "Info",
+            ResultValue = $"TCP: {_gatewayPath?.PathEvidence?.Verdict ?? "Not tested"}; UDP: {_relayPath?.PathEvidence?.Verdict ?? "Not tested"}",
+            DetailedInfo = string.Join("\n", tests.Select(t => t?.ResultValue ?? "No observation")) +
+                "\nSee the individual path tests. Local routes cannot establish whether traffic stays in Azure."
+        });
+    }
+
+    static async Task<TestResult> AssessPath(bool udp)
+    {
+        var path = new PathEvidence();
+        var result = new TestResult
+        {
+            Id = udp ? "L-UDP-07" : "L-TCP-07", Category = udp ? "udp" : "tcp",
+            Name = udp ? "TURN UDP routing" : "Gateway TCP routing", PathEvidence = path
+        };
+        path.Host = udp ? RelayName : (await DiscoverRdpGatewayFromAfd()).host;
+        var targets = new HashSet<IPAddress>();
+        if (udp && _turnProbe != null) targets.Add(_turnProbe.Relay);
+        if (path.Host != null)
+        {
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                foreach (var ip in await Dns.GetHostAddressesAsync(path.Host, AddressFamily.InterNetwork, timeout.Token))
+                    targets.Add(ip);
+            }
+            catch (Exception ex) when (ex is SocketException or OperationCanceledException)
+            {
+                path.Notes.Add($"DNS lookup unavailable: {ex.Message}");
+            }
+        }
+        var targetKnown = targets.Count > 0 && targets.All(ip => InRange(ip, udp) || LookupWvdRegionFromServiceTags(ip) != null);
+        if (!targetKnown) path.Notes.Add("Missing or unexpected DNS answer. Check Private Link and service ranges before attributing DNS rewriting.");
+        try
+        {
+            var adapters = ActiveInterfaces();
+            var vpn = FindVpnAdapters().Select(n => n.Id).ToHashSet();
+            foreach (var n in adapters.Values.Where(n => vpn.Contains(n.Id)))
+                path.Components.Add($"Adapter: {n.Name} ({n.Description})");
+            var processes = RunningNetworkProcesses();
+            foreach (var agent in _networkStackAgents.Where(a => processes.Values.Contains(a.proc, StringComparer.OrdinalIgnoreCase)))
+                path.Components.Add($"{agent.label} ({agent.proc})");
+            if (!udp && !_isCloudPcMode)
+            {
+                path.Live = ReadLiveGateways(processes, adapters.Values, vpn, path.Notes);
+                path.Incomplete = path.Notes.Count > 0;
+            }
+            if (path.Components.Count > 0)
+                path.Notes.Add("Running components do not identify forwarding mode. Zscaler and GlobalProtect can apply per-process exclusions.");
+            var routes = EnumerateForwardRoutesFast();
+            if (routes.Count == 0) path.Notes.Add("Windows returned no usable route table.");
+            foreach (var (destination, route) in RangeRoutes(routes, udp))
+                path.Routes.Add(DescribeRoute(destination, route, adapters, vpn));
+            foreach (var ip in targets)
+                if (EndpointRoute(ip, adapters, vpn, path.Notes) is { } endpoint) path.Routes.Add(endpoint);
+            var kinds = path.Routes.Select(r => r.Kind).Distinct().ToArray();
+            path.Route = kinds.Length == 1 ? kinds[0] : kinds.Contains("VPN") ? "Mixed" : "Unknown";
+        }
+        catch (NetworkInformationException ex) { path.Notes.Add($"Network information unavailable: {ex.Message}"); }
+
+        if (udp)
+        {
+            await CompareEgress(path);
+            if (_turnProbe == null) path.Notes.Add("No validated TURN probe response. A timeout does not identify the cause.");
+            try
+            {
+                var rules = ReadFirewallRulesFromRegistry();
+                if (rules.Any(r => r.Direction.Equals("Out", StringComparison.OrdinalIgnoreCase) &&
+                    r.Action.Equals("Block", StringComparison.OrdinalIgnoreCase) && r.Protocol is 17 or 256 &&
+                    !FirewallRuleAnalysis.IsLoopbackOnly(r) && FirewallRuleAnalysis.PortMatches(r.RemotePort, 3478)))
+                    path.Notes.Add("Potential outbound firewall restriction for UDP 3478. Rule scope and reachability are separate from routing.");
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+            {
+                path.Notes.Add($"Firewall rules unavailable: {ex.GetType().Name}");
+            }
+        }
+        else if (path.Host != null) await InspectProxy(path, new Uri($"https://{path.Host}"));
+
+        path.Verdict = path.Decide(udp, targetKnown);
+        if (path.Verdict == "VPN adapter match") path.Scope = "Live";
+        result.Status = path.Verdict switch
+        {
+            "Likely bypassed" => "Passed",
+            "Unknown" or "Not tested" => "Info",
+            _ => "Warning"
+        };
+        var scope = path.Scope == "Live" ? "Live RDP gateway socket" :
+            udp ? "TURN UDP 3478 probe" : "Gateway TCP 443 probe";
+        result.ResultValue = $"{scope}: {path.Verdict} (local route: {path.Route})";
+        result.DetailedInfo = path.Describe();
+        return result;
+    }
+
+    static readonly IPNetwork GatewayRange = IPNetwork.Parse("40.64.144.0/20");
+    static readonly IPNetwork RelayRange = IPNetwork.Parse("51.5.0.0/16");
+    static bool InRange(IPAddress ip, bool udp) => (udp ? RelayRange : GatewayRange).Contains(ip);
+
+    [DllImport("iphlpapi.dll")]
+    static extern int GetBestRoute(uint destination, uint source, out MIB_IPFORWARDROW route);
+
+    static RouteEntry ToRoute(MIB_IPFORWARDROW row)
+    {
+        var address = new IPAddress(row.dwForwardDest);
+        return new(IpToUint32(address), MaskToPrefixLen(IpToUint32(new IPAddress(row.dwForwardMask))),
+            new IPAddress(row.dwForwardNextHop).ToString(), "", (int)row.dwForwardMetric1,
+            address.ToString(), row.dwForwardIfIndex);
+    }
+
+    static PathRoute DescribeRoute(string target, RouteEntry? route, Dictionary<uint, NetworkInterface> adapters, HashSet<string> vpn)
+    {
+        if (route is not { } r || !adapters.TryGetValue(r.index, out var n))
+            return new(target, "Unknown", "Unknown", route?.index ?? 0, route?.gateway ?? "Unknown");
+        var kind = vpn.Contains(n.Id) ? "VPN" :
+            n.NetworkInterfaceType is NetworkInterfaceType.Ethernet or NetworkInterfaceType.Wireless80211 &&
+            !Regex.IsMatch(n.Description, "virtual|hyper-v|vmware|vEthernet", RegexOptions.IgnoreCase) ? "Physical" : "Unknown";
+        return new(target, kind, n.Name, r.index, r.gateway);
+    }
+
+    internal static IEnumerable<(string destination, RouteEntry? route)> RangeRoutes(List<RouteEntry> routes, bool udp)
+    {
+        var range = udp ? RelayRange : GatewayRange;
+        var network = IpToUint32(range.BaseAddress);
+        // Exclude Windows' automatic network/broadcast host routes. Explicit DNS targets are checked separately.
+        var last = network | (uint.MaxValue >> range.PrefixLength);
+        var boundaries = new SortedSet<uint> { network + 1, last };
+        foreach (var r in routes)
+        {
+            if (r.prefixLen == 0) continue;
+            var end = r.prefixLen == 32 ? r.dest : r.dest | (uint.MaxValue >> r.prefixLen);
+            if (r.dest > network && r.dest < last) boundaries.Add(r.dest);
+            if (end >= network && end < last) boundaries.Add(end + 1);
+        }
+        var points = boundaries.ToArray();
+        for (int i = 0; i < points.Length - 1; i++)
+        {
+            var start = points[i];
+            var best = FindBestRoute(routes, start);
+            if (best is { } winner && routes.Any(r => r.index != winner.index && r.metric == winner.metric &&
+                r.prefixLen == winner.prefixLen && r.dest == winner.dest)) best = null;
+            yield return ($"{Uint32ToIp(start)} - {Uint32ToIp(points[i + 1] - 1)}", best);
+        }
+    }
+
+    internal static string ClassifySource(IPAddress address, string? owner, string? directRanges, string? tunnelRanges)
+    {
+        bool? Matches(string? ranges)
+        {
+            bool found = false;
+            foreach (var item in (ranges ?? "").Split([',', ';'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (!IPNetwork.TryParse(item, out var range)) return null;
+                found |= range.Contains(address);
+            }
+            return found;
+        }
+        if (Matches(directRanges) is not bool direct || Matches(tunnelRanges) is not bool configured)
+            return "Invalid CIDR configuration";
+        var tunnel = configured || Regex.IsMatch(owner ?? "", @"\b(Zscaler|Palo Alto Networks|Prisma Access|Netskope|iboss|Forcepoint)\b", RegexOptions.IgnoreCase);
+        return direct && tunnel ? "Conflicting" : direct ? "Direct" : tunnel ? "VPN/SWG" : "Unknown";
+    }
+
+    static readonly IPNetwork[] NonPublicRanges = new[] {
+        "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "192.0.0.0/24", "192.0.2.0/24",
+        "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/3"
+    }.Select(IPNetwork.Parse).ToArray();
+
+    internal static bool PublicSource(IPAddress ip) => ip.AddressFamily == AddressFamily.InterNetwork &&
+        !IsPrivateIp(ip) && !NonPublicRanges.Any(range => range.Contains(ip));
+
+    static async Task CompareEgress(PathEvidence path)
+    {
+        async Task<Egress?> Observe(IPAddress? source)
+        {
+            string? owner = null;
+            try
+            {
+                var geo = await FetchGeoIpAsync(source == null ? "https://ipinfo.io/json" : $"https://ipinfo.io/{source}/json",
+                    TimeSpan.FromSeconds(3));
+                if (source == null && geo.TryGetProperty("ip", out var ip)) IPAddress.TryParse(ip.GetString(), out source);
+                foreach (var key in new[] { "org", "organization", "organization_name" })
+                    if (geo.TryGetProperty(key, out var org) && org.ValueKind == JsonValueKind.String) { owner = org.GetString(); break; }
+                if (owner == null && geo.TryGetProperty("connection", out var connection) && connection.ValueKind == JsonValueKind.Object &&
+                    connection.TryGetProperty("org", out var name)) owner = name.GetString();
+            }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
+            {
+                path.Notes.Add($"Egress owner lookup unavailable: {ex.GetType().Name}");
+            }
+            if (source == null) return null;
+            return new(source.ToString(), owner, ClassifySource(source, owner,
+                Environment.GetEnvironmentVariable("W365_DIRECT_CIDRS"), Environment.GetEnvironmentVariable("W365_TUNNEL_CIDRS")));
+        }
+        path.Https = await Observe(null);
+        if (_turnProbe is not { Source: { } source } probe || !InRange(probe.Relay, true)) return;
+        path.Notes.Add($"STUN Binding response from {probe.Relay}:3478, not a live session allocation.");
+        if (!PublicSource(source))
+        {
+            path.Notes.Add("Non-public mapped address; no ownership lookup.");
+            return;
+        }
+        path.Turn = await Observe(source);
+        if (path.Https != null)
+            path.Notes.Add((path.Https.Address == path.Turn?.Address ? "Same" : "Different") +
+                " HTTPS and UDP addresses. NAT pools and shared egress can obscure routing. HTTPS is not gateway egress.");
+    }
+}

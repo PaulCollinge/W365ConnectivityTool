@@ -343,7 +343,7 @@ const ALL_TESTS = [
     },
     {
         id: 'C-NET-02', name: 'CPC RDP Egress Check',
-        description: 'Validates RDP traffic stays within Azure backbone (no unexpected egress)',
+        description: 'Summarises gateway TCP and TURN UDP routing evidence on the host',
         category: 'cloudpc', source: 'cloudpc'
     },
     {

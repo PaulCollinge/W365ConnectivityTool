@@ -1150,6 +1150,7 @@ async function decodeCompressedHash(raw) {
             azureRegion: parsed.ar || undefined,
             results: parsed.r.map(c => ({
                 id: c.i,
+                pathEvidence: c.p,
                 status: STATUS_EXPAND[c.s] || c.s,
                 resultValue: c.v || '',
                 detailedInfo: c.d || '',
@@ -1213,6 +1214,28 @@ async function parseLocalJsonFile(file) {
     return JSON.parse(await file.text());
 }
 
+function sanitizePathEvidence(p) {
+    if (!p || typeof p !== 'object') return undefined;
+    const verdicts = ['Confirmed proxy', 'VPN adapter match', 'Likely tunnelled',
+        'Mixed routes', 'Unknown', 'Not tested', 'Likely bypassed'];
+    if (!verdicts.includes(p.verdict)) return undefined;
+    const text = value => typeof value === 'string' ? truncateUnicode(value, 500) : undefined;
+    const strings = values => Array.isArray(values) ? values.slice(0, 100).map(text).filter(Boolean) : [];
+    const egress = e => e && { address: text(e.address), organization: text(e.organization), classification: text(e.classification) };
+    const rows = (values, map) => Array.isArray(values) ? values.slice(0, 512).filter(x => x && typeof x === 'object').map(map) : [];
+    return {
+        scope: text(p.scope), verdict: p.verdict, route: text(p.route), host: text(p.host),
+        proxy: text(p.proxy), winHttp: text(p.winHttp), systemProxy: text(p.systemProxy),
+        connectAccepted: typeof p.connectAccepted === 'boolean' ? p.connectAccepted : undefined,
+        incomplete: p.incomplete === true,
+        https: egress(p.https), turn: egress(p.turn), components: strings(p.components), notes: strings(p.notes),
+        routes: rows(p.routes, r => ({ destination: text(r.destination), kind: text(r.kind), adapter: text(r.adapter),
+            interfaceIndex: Number.isInteger(r.interfaceIndex) ? r.interfaceIndex : undefined, nextHop: text(r.nextHop) })),
+        live: rows(p.live, r => ({ process: text(r.process), pid: Number.isInteger(r.pid) ? r.pid : undefined,
+            local: text(r.local), remote: text(r.remote), adapter: text(r.adapter), vpn: r.vpn === true }))
+    };
+}
+
 function sanitizeImportedResult(lr) {
     if (!lr || typeof lr !== 'object') return null;
     // id is required and must be a primitive that can be coerced to a short string
@@ -1243,6 +1266,7 @@ function sanitizeImportedResult(lr) {
         status,
         resultValue: clampStr(lr.resultValue || lr.result, 10000),
         detailedInfo: clampStr(lr.detailedInfo || lr.details),
+        pathEvidence: sanitizePathEvidence(lr.pathEvidence),
         duration,
         remediationUrl: clampStr(lr.remediationUrl, 2000),
         remediationText: clampStr(lr.remediationText, 5000),
@@ -1445,6 +1469,7 @@ function processImportedData(data) {
                 status: lr.status || 'Passed',
                 resultValue: lr.resultValue || lr.result || '',
                 detailedInfo: lr.detailedInfo || lr.details || '',
+                pathEvidence: lr.pathEvidence,
                 duration: lr.duration || 0,
                 remediationUrl: lr.remediationUrl || '',
                 remediationText: lr.remediationText || ''
@@ -1690,128 +1715,6 @@ function lookupIpGeo(ip) {
 
 function formatGeoLabel(city, country) {
     return [city, country].filter(Boolean).join(', ') || 'unknown';
-}
-
-// Helper: extract VPN/SWG names from resultValue "VPN detected (Name) — ..." or detailedInfo
-function extractVpnNames(tests) {    const names = new Set();
-    for (const t of tests) {
-        if (!t) continue;
-        // Try resultValue first: "VPN/SWG detected (Name1, Name2) — ..."
-        const rvMatch = (t.resultValue || '').match(/detected\s*\(([^)]+)\)/i);
-        if (rvMatch) {
-            rvMatch[1].split(',').map(s => s.trim()).filter(Boolean).forEach(n => names.add(n));
-        }
-        // Also check detailedInfo for "VPN adapter detected: Name (Desc)" or "SWG process running: Name (PID: ...)"
-        if (t.detailedInfo) {
-            t.detailedInfo.split('\n')
-                .filter(l => /VPN adapter detected:|SWG.*process running:/i.test(l))
-                .forEach(l => {
-                    const m = l.match(/(?:detected|running):\s*([^\s(]+(?:\s+[^\s(]+)*)/i);
-                    if (m) {
-                        let name = m[1].trim();
-                        name = name.replace(/\s*\(.*$/, '').trim();
-                        if (name) names.add(name);
-                    }
-                });
-        }
-    }
-    return [...names];
-}
-
-// Extract the actual interceptor names from test results (for Warning state).
-// Looks for: new format "Intercepting RDP traffic (System proxy, ...)" in resultValue,
-// or falls back to ⚠ lines in detailedInfo (works with old scanner output).
-function extractInterceptorNames(tests) {
-    for (const t of tests) {
-        if (!t) continue;
-        // New scanner format: "Intercepting RDP traffic (System proxy, VPN name)"
-        const m = (t.resultValue || '').match(/Intercepting[^(]*\(([^)]+)\)/i);
-        if (m) return m[1].trim();
-    }
-    // Fallback for old scanner: parse ⚠ lines from detailedInfo
-    const interceptors = [];
-    for (const t of tests) {
-        if (!t || !t.detailedInfo) continue;
-        for (const line of t.detailedInfo.split('\n')) {
-            if (!/⚠|\\u26A0/.test(line)) continue;
-            if (/system proxy/i.test(line)) { interceptors.push('System proxy'); continue; }
-            if (/WinHTTP/i.test(line)) { interceptors.push('WinHTTP proxy'); continue; }
-            if (/routes.*VPN|VPN.*interface/i.test(line)) {
-                const vm = line.match(/gateway.*routes via VPN interface\s+(\S+)/i);
-                interceptors.push(vm ? `VPN (${vm[1]})` : 'VPN tunnel');
-                continue;
-            }
-            if (/HTTP_PROXY|HTTPS_PROXY|ALL_PROXY/i.test(line)) { interceptors.push('Proxy env var'); continue; }
-            if (/routes through VPN/i.test(line)) { interceptors.push('VPN tunnel'); continue; }
-        }
-    }
-    return [...new Set(interceptors)].join(', ') || '';
-}
-
-// Extract the precise W365/AVD service ranges a VPN/tunnel is actually capturing
-// (i.e. NOT being bypassed), from the scanner's routing-table analysis written
-// into detailedInfo by ProbeAvdServiceRanges. Returns labelled, de-duplicated
-// strings the user can act on, e.g. "40.64.144.0/20 (via VPN tunnel)".
-function extractVpnCapturedRanges(tests) {
-    const out = [];
-    const seen = new Set();
-    const push = (range, via) => {
-        const r = (range || '').trim();
-        const key = r + '|' + via;
-        if (r && !seen.has(key)) { seen.add(key); out.push(`${r} (${via})`); }
-    };
-    // Split "a/24, b/16 (within X)" into individual CIDRs, dropping trailing prose.
-    const splitRanges = (s) => s.split(',')
-        .map(x => x.replace(/\s*\u2014.*$/, '').trim())
-        .filter(Boolean);
-    for (const t of tests) {
-        if (!t || !t.detailedInfo) continue;
-        for (const raw of t.detailedInfo.split('\n')) {
-            const line = raw.trim();
-            let m = line.match(/VPN tunnel is carrying W365\/AVD traffic for:\s*(.+)$/i);
-            if (m) { splitRanges(m[1]).forEach(r => push(r, 'via VPN tunnel')); continue; }
-            m = line.match(/egresses via an UNRECOGNISED non-primary interface for:\s*(.+)$/i);
-            if (m) { splitRanges(m[1].split('\u2014')[0]).forEach(r => push(r, 'diverted \u2014 unrecognised interface')); continue; }
-            m = line.match(/RDP gateway\s+([\d.]+)\s*\(([^)]+)\)\s*routes via VPN/i);
-            if (m) { push(m[2] || m[1], 'RDP gateway via VPN'); continue; }
-        }
-    }
-    return out;
-}
-
-// Parse the scanner's per-solution "══ Detected security solutions (N) ══" block
-// (written by L-TCP-07 / RunProxyVpnDetection when more than one VPN/SWG is
-// present) into structured entries so the dashboard can render EACH VPN/SWG on
-// its own row with its own bypass verdict. Returns [{ kind, name, ok, detail[] }].
-function extractSecuritySolutions(tests) {
-    for (const t of tests) {
-        if (!t || !t.detailedInfo) continue;
-        const lines = t.detailedInfo.split('\n');
-        const start = lines.findIndex(l => /Detected security solutions/i.test(l));
-        if (start === -1) continue;
-        const solutions = [];
-        let cur = null;
-        for (let i = start + 1; i < lines.length; i++) {
-            const trimmed = lines[i].trim();
-            if (!trimmed) continue;            // skip blank lines inside the block
-            if (!/^\s/.test(lines[i])) break;  // an un-indented line ends the block
-            const hdr = trimmed.match(/^\d+\.\s*(VPN tunnel|SWG\/security agent):\s*(.+)$/i);
-            if (hdr) {
-                const kind = /VPN/i.test(hdr[1]) ? 'VPN' : 'SWG';
-                let name = hdr[2].trim();
-                if (kind === 'VPN') name = name.replace(/\s*\(.*$/, '').trim(); // drop "(Description)"
-                cur = { kind, name, ok: null, detail: [] };
-                solutions.push(cur);
-                continue;
-            }
-            if (!cur) continue;
-            if (/^⚠/.test(trimmed)) { cur.ok = false; cur.detail.push(trimmed.replace(/^⚠\s*(ISSUE:)?\s*/, '')); continue; }
-            if (/^✓/.test(trimmed)) { if (cur.ok === null) cur.ok = true; cur.detail.push(trimmed.replace(/^✓\s*/, '')); continue; }
-            cur.detail.push(trimmed); // continuation / range sub-line
-        }
-        if (solutions.length) return solutions;
-    }
-    return [];
 }
 
 // ── Export results as a text report ──
@@ -2231,30 +2134,12 @@ async function generateExportText() {
             const icon = tcpDns.status === 'Passed' ? '✓' : '⚠';
             lines.push(`    ${icon} DNS Hijacking:    ${tcpDns.resultValue}`);
         }
-        if (tcpVpn) {
-            // Smart display: prefer showing VPN detection status over raw resultValue
-            const turnVpnRef = r('L-UDP-07') || r('C-UDP-07');
-            const vpnNamesReport = extractVpnNames([tcpVpn, turnVpnRef]);
-            const tcpTimedOutR = /timed out/i.test(tcpVpn.resultValue);
-            if (tcpTimedOutR && vpnNamesReport.length > 0) {
-                // TCP timed out but VPN detected via UDP — show the VPN name
-                lines.push(`    ✓ Proxy/VPN/SWG:    VPN detected (${vpnNamesReport.join(', ')}) — RDP correctly bypassed (split-tunnel)`);
-                lines.push(`                        (TCP test timed out — VPN status inferred from UDP test)`);
-            } else if (tcpTimedOutR) {
-                lines.push(`    ⚠ Proxy/VPN/SWG:    ${tcpVpn.resultValue}`);
-            } else if (tcpVpn.status === 'Passed' && vpnNamesReport.length > 0 && !/detected/i.test(tcpVpn.resultValue)) {
-                // Passed but resultValue doesn't mention VPN (old scanner) — fill in from detailedInfo
-                lines.push(`    ✓ Proxy/VPN/SWG:    VPN detected (${vpnNamesReport.join(', ')}) — RDP correctly bypassed`);
-            } else {
-                const icon = tcpVpn.status === 'Passed' ? '✓' : '⚠';
-                lines.push(`    ${icon} Proxy/VPN/SWG:    ${tcpVpn.resultValue}`);
-            }
-        }
-        if (reportHttpIp && reportStunIp) {
+        if (tcpVpn) lines.push(`    Gateway routing:     ${tcpVpn.resultValue}`);
+        if (reportHttpIp && reportStunIp && !r('L-UDP-07')?.pathEvidence) {
             const httpLabel = formatGeoLabel(reportHttpCity, reportHttpCountry);
             const stunLabel = formatGeoLabel(reportStunCity, reportStunCountry);
             if (reportHttpIp === reportStunIp) {
-                lines.push(`    ✓ Split-path:         No proxy / split-path routing detected`);
+                lines.push(`    General HTTPS and STUN have the same public address; RDP routing is not established.`);
             } else if (reportIsDualStack) {
                 lines.push(`    ✓ Dual-stack:         IPv4 + IPv6 in use (HTTP via one, STUN via the other) — normal`);
                 lines.push(`                          HTTP: ${reportHttpIp}  ·  STUN: ${reportStunIp}`);
@@ -2321,19 +2206,10 @@ async function generateExportText() {
     if (reportNatLine || turnTls || turnVpn || reportIsCgnat) {
         lines.push(`  UDP-based RDP Path Optimisation:`);
         if (reportNatLine) lines.push(reportNatLine);
+        if (turnVpn) lines.push(`    TURN routing:        ${turnVpn.resultValue}`);
         if (turnTls) {
             const icon = turnTls.status === 'Passed' ? '✓' : '⚠';
             lines.push(`    ${icon} TLS Inspection:   ${turnTls.resultValue}`);
-        }
-        if (turnVpn) {
-            // Smart display: show VPN name even if resultValue uses old format
-            const vpnNamesUdpReport = extractVpnNames([turnVpn]);
-            if (turnVpn.status === 'Passed' && vpnNamesUdpReport.length > 0 && !/detected/i.test(turnVpn.resultValue)) {
-                lines.push(`    ✓ Proxy/VPN/SWG:    VPN detected (${vpnNamesUdpReport.join(', ')}) — UDP correctly bypassed`);
-            } else {
-                const icon = turnVpn.status === 'Passed' ? '✓' : '⚠';
-                lines.push(`    ${icon} Proxy/VPN/SWG:    ${turnVpn.resultValue}`);
-            }
         }
         if (reportIsCgnat) {
             const natR = r('B-UDP-02');
@@ -2608,6 +2484,7 @@ async function sendResultsToIT() {
             id: r.id, name: r.name, category: r.category, source: r.source,
             status: r.status, resultValue: r.resultValue || '',
             detailedInfo: r.detailedInfo || '', duration: r.duration || 0,
+            pathEvidence: r.pathEvidence,
             remediationUrl: r.remediationUrl || '', remediationText: r.remediationText || ''
         }))
     };
@@ -2776,6 +2653,7 @@ function exportJsonReport() {
             status: r.status,
             resultValue: r.resultValue || '',
             detailedInfo: r.detailedInfo || '',
+            pathEvidence: r.pathEvidence,
             duration: r.duration || 0,
             remediationUrl: r.remediationUrl || '',
             remediationText: r.remediationText || ''
@@ -2824,6 +2702,7 @@ async function copyShareLink() {
                 let d = r.detailedInfo || '';
                 if (d.length > MAX_DETAIL) d = truncateUnicode(d, MAX_DETAIL) + '…[truncated]';
                 if (d) obj.d = d;
+                if (r.pathEvidence) obj.p = { verdict: r.pathEvidence.verdict, route: r.pathEvidence.route };
                 if (r.duration) obj.t = r.duration;
                 return obj;
             });
@@ -3681,7 +3560,7 @@ async function updateKeyFindings(results) {
             const m = stunResult.detailedInfo.match(/Reflexive IP:\s*(\S+)/);
             if (m) stunReflexiveIp = m[1];
         }
-        if (httpEgressIp && stunReflexiveIp) {
+        if (httpEgressIp && stunReflexiveIp && !r('L-UDP-07')?.pathEvidence && !r('C-UDP-07')?.pathEvidence) {
             if (httpEgressIp === stunReflexiveIp) {
                 // Same IP — no split-path (don't show, it's noise when everything is fine)
             } else {
@@ -3809,102 +3688,20 @@ async function updateKeyFindings(results) {
 
     // ── 7. VPN / Proxy / SWG ──
     const rdpOptLink = '<a href="https://learn.microsoft.com/en-us/windows-365/enterprise/optimization-of-rdp" target="_blank" rel="noopener">RDP optimization guide</a>';
-    const vpnTcp = r('L-TCP-07') || r('C-TCP-07');
-    const vpnUdp = r('L-UDP-07') || r('C-UDP-07');
-
-    if (vpnTcp && vpnTcp.status !== 'NotRun' && vpnTcp.status !== 'Pending') {
-        const contradictoryDirectRoute = typeof vpnWarningContradictsDirectRoute === 'function'
-            && vpnWarningContradictsDirectRoute(vpnTcp, results);
-        // When the scanner detected more than one VPN/SWG it emits a per-solution
-        // verdict block. Render each solution on its own row so the user can see,
-        // for every VPN/SWG independently, whether RDP is bypassing it correctly.
-        const solutions = extractSecuritySolutions([vpnTcp, vpnUdp]);
-        if (solutions.length > 0 && !contradictoryDirectRoute) {
-        for (const s of solutions) {
-            const detail = s.detail.map(d => esc(d)).join('<br>');
-            if (s.ok === false) {
-                add('kf-error', `${esc(s.kind)}: ${esc(s.name)}`,
-                    '🔺 Intercepting W365/RDP traffic — add the W365/AVD ranges to its bypass/exclude list',
-                    (detail ? detail + '<br>' : '') + `See ${rdpOptLink}`);
-            } else {
-                add('kf-pass', `${esc(s.kind)}: ${esc(s.name)}`,
-                    '✓ RDP correctly bypassed (split-tunnel)',
-                    (detail ? detail + '<br>' : '') + `See ${rdpOptLink}`);
-            }
-        }
-        } else {
-        const tcpPass = vpnTcp.status === 'Passed' || contradictoryDirectRoute;
-        const udpPass = !vpnUdp || vpnUdp.status === 'Passed' || contradictoryDirectRoute;
-        const tcpTimedOut = !tcpPass && /timed out/i.test(vpnTcp.resultValue);
-        const udpTimedOut = vpnUdp && vpnUdp.status !== 'Passed' && /timed out/i.test(vpnUdp.resultValue);
-        const vpnNames = extractVpnNames([vpnTcp, vpnUdp]);
-        const vpnNameStr = vpnNames.length ? vpnNames.map(n => esc(n)).join(', ') : '';
-        // If VPN names were found in any test data (resultValue or detailedInfo) and tests passed,
-        // the VPN is present but RDP is being correctly bypassed (otherwise status would be Warning).
-        const vpnDetectedAnywhere = vpnNames.length > 0;
-        if (tcpTimedOut && udpPass) {
-            // TCP test timed out but UDP is clean — infer VPN status from UDP
-            const udpBypassed = vpnDetectedAnywhere ||
-                (vpnUdp && /bypassed|split-tunnel/i.test(vpnUdp.resultValue));
-            if (udpBypassed) {
-                add('kf-pass', 'VPN / Proxy',
-                    `✓ ${vpnNameStr ? vpnNameStr + ' — ' : ''}RDP correctly bypassed (split-tunnel)`,
-                    (vpnNameStr ? `VPN detected: ${vpnNameStr}<br>` : '') +
-                    'TCP test timed out (slow WPAD auto-discovery) — UDP path confirmed split-tunnel<br>' + `See ${rdpOptLink}`);
-            } else {
-                add('kf-pass', 'VPN / Proxy', 'None detected — direct routing',
-                    'Note: TCP test timed out (slow WPAD auto-discovery) — UDP path confirmed clean');
-            }
-        } else if (tcpPass && udpPass) {
-            // Check if VPN/SWG was detected but RDP correctly bypasses it
-            const bypassed = vpnDetectedAnywhere ||
-                /bypassed|split-tunnel/i.test(vpnTcp.resultValue) ||
-                             (vpnUdp && /bypassed|split-tunnel/i.test(vpnUdp.resultValue));
-            if (bypassed) {
-                add('kf-pass', 'VPN / Proxy',
-                    `✓ ${vpnNameStr ? vpnNameStr + ' — ' : ''}RDP correctly bypassed (split-tunnel)`,
-                    (vpnNameStr ? `VPN/SWG detected: ${vpnNameStr}<br>` : '') +
-                    `Both TCP and UDP paths bypass VPN — split-tunnel working correctly<br>See ${rdpOptLink}`);
-            } else {
-                add('kf-pass', 'VPN / Proxy', 'None detected — direct routing');
-            }
-        } else {
-            // Extract the actual interceptor (works with both old and new scanner output)
-            const interceptorStr = extractInterceptorNames([vpnTcp, vpnUdp]);
-            // Pull the precise W365/AVD ranges the tunnel is capturing so the user
-            // can see exactly what is NOT being bypassed (and what to add to the
-            // VPN/SWG exclude list).
-            const capturedRanges = extractVpnCapturedRanges([vpnTcp, vpnUdp]);
-            const vpnDetail = [
-                interceptorStr ? `Interceptor: ${esc(interceptorStr)}` : '',
-                capturedRanges.length ? `Caught by tunnel: ${esc(capturedRanges.join(', '))}` : ''
-            ].filter(Boolean).join('<br>');
-            // If both tests timed out (not a proxy/VPN issue — just slow checks)
-            if (tcpTimedOut && udpTimedOut) {
-                add('kf-pass', 'VPN / Proxy', '⚠ Tests timed out — could not determine',
-                    'Both TCP and UDP VPN/proxy detection tests timed out. This typically indicates slow WPAD auto-discovery or firewall rule enumeration.<br>' + `See ${rdpOptLink}`);
-            } else {
-                // Check if one path is bypassed but the other isn't
-                const tcpBypassed = tcpPass && /bypassed|split-tunnel/i.test(vpnTcp.resultValue);
-                const udpBypassed = vpnUdp && vpnUdp.status === 'Passed' && /bypassed|split-tunnel/i.test(vpnUdp.resultValue);
-                const which = [];
-                if (!tcpPass && !tcpTimedOut) which.push('TCP' + (udpBypassed ? ' (UDP bypassed ✓)' : ''));
-                if (vpnUdp && vpnUdp.status !== 'Passed' && !udpTimedOut) which.push('UDP' + (tcpBypassed ? ' (TCP bypassed ✓)' : ''));
-                if (which.length > 0) {
-                    add('kf-error', 'VPN / Proxy',
-                        `🔺 Intercepting ${which.join(' & ')} path — causes higher latency, reduced performance &amp; reliability`,
-                        (vpnDetail ? vpnDetail + '<br>' : '') + `See ${rdpOptLink}`);
-                } else {
-                    // One timed out but the other has real issues — show generic warning
-                    add('kf-error', 'VPN / Proxy',
-                        '⚠ Proxy/VPN/SWG issues detected',
-                        (vpnDetail ? vpnDetail + '<br>' : '') + `See ${rdpOptLink}`);
-                }
-            }
-        }
-        }
+    const routingRows = rdpPathRows(Object.fromEntries(results.map(t => [t.id, t])));
+    for (const row of routingRows) {
+        const p = row.result.pathEvidence;
+        const detail = p ? [
+            p.route && `Windows route: ${p.route}`,
+            ...(p.live || []).map(x => `${x.process} PID ${x.pid}: ${x.remote} (${x.adapter})`),
+            p.proxy && `Scanner proxy: ${p.proxy}`,
+            p.https && `HTTPS: ${p.https.address} (${p.https.organization || 'owner unknown'})`,
+            p.turn && `TURN probe: ${p.turn.address} (${p.turn.organization || 'owner unknown'})`,
+            ...(p.components || [])
+        ].filter(Boolean).join(' · ') : `Legacy or incomplete result: ${row.result.resultValue}`;
+        add(row.warning ? 'kf-issue' : 'kf-path', `${row.label} routing`, esc(row.text),
+            `${esc(detail)}<br>Scanner probes can differ from Windows App. See ${rdpOptLink}`);
     }
-
     // ── 8. TLS Inspection ──
     const tlsTcp = r('L-TCP-06');
     const tlsUdp = r('L-UDP-06');
@@ -4069,6 +3866,7 @@ async function updateKeyFindings(results) {
 
     const attention = rows.filter(it => it.cls === 'kf-error' || it.cls === 'kf-issue');
     const confirmed = rows.filter(it => it.cls === 'kf-pass' || it.cls === 'kf-info');
+    const observations = rows.filter(it => it.cls === 'kf-path');
     const okCount = confirmed.length;
 
     // Header: badge, headline + sub-line, tally pills.
@@ -4083,6 +3881,10 @@ async function updateKeyFindings(results) {
         badgeCls = 'warn'; badgeIcon = '⚠️';
         headline = `${warnings} item${warnings > 1 ? 's' : ''} to review`;
         subline = 'No blocking issues — the points below may affect session quality.';
+    } else if (observations.length) {
+        badgeCls = 'ok'; badgeIcon = 'ℹ';
+        headline = 'No blocking issues detected';
+        subline = 'Routing observations are shown separately. A scanner probe cannot verify session bypass.';
     } else {
         badgeCls = 'ok'; badgeIcon = '✓';
         headline = 'Configuration is as expected';
@@ -4158,7 +3960,10 @@ async function updateKeyFindings(results) {
             `</div>`;
     }
 
-    content.innerHTML = topHtml + bandHtml + confirmedHtml;
+    const observationHtml = observations.map(it =>
+        `<div class="kf-row kf-info"><span class="kf-row-label">${it.label}</span>` +
+        `<span class="kf-row-val">${it.value}<span class="kf-sub">${it.sub}</span></span></div>`).join('');
+    content.innerHTML = topHtml + (attention.length || !observations.length ? bandHtml : '') + observationHtml + confirmedHtml;
     applyAutomaticTextDirection(panel);
     panel.classList.remove('hidden');
 }

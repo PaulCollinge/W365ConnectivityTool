@@ -1952,6 +1952,25 @@ function detectSwgSplitEgress(lookup) {
 }
 
 // ── Security Status Bar ──
+function rdpPathRows(lookup) {
+    const rows = [];
+    for (const side of ['L', 'C']) {
+        for (const protocol of ['TCP', 'UDP']) {
+            const id = `${side}-${protocol}-07`;
+            const result = lookup[id];
+            if (!result || ['NotRun', 'Pending'].includes(result.status)) continue;
+            const evidence = result.pathEvidence;
+            const label = `${side === 'L' ? 'Client' : 'Host'} ${protocol}`;
+            const verdict = evidence?.verdict || (result.status === 'Skipped' ? 'Not tested' : 'Unknown');
+            const warning = ['Confirmed proxy', 'VPN adapter match', 'Likely tunnelled', 'Mixed routes'].includes(verdict)
+                || (!evidence && ['Warning', 'Failed'].includes(result.status));
+            const scope = verdict === 'VPN adapter match' ? 'live socket' : 'probe';
+            rows.push({ label, verdict, warning, result, text: `${label} ${scope}: ${verdict}` });
+        }
+    }
+    return rows;
+}
+
 function updateMapSecurityBar(lookup) {
     const tls = lookup['L-TCP-06'];
     const proxy = lookup['L-TCP-07'];
@@ -2012,7 +2031,19 @@ function updateMapSecurityBar(lookup) {
     // honestly instead of asserting absence. Only overrides a clean/absent route
     // verdict — a real route-level VPN (Failed/Warning) keeps its stronger badge.
     const swg = detectSwgSplitEgress(lookup);
-    if (swg.present && (!proxy || proxy.status === 'Passed' || proxy.status === 'NotRun')) {
+    const paths = rdpPathRows(lookup);
+    if (paths.length) {
+        const badge = document.getElementById('sec-proxy-badge');
+        const icon = document.getElementById('sec-proxy-badge-icon');
+        const text = document.getElementById('sec-proxy-badge-text');
+        if (badge && icon && text) {
+            const warn = paths.some(p => p.warning);
+            badge.className = 'security-badge ' + (warn ? 'warn' : 'info');
+            icon.textContent = warn ? '⚠' : 'ℹ';
+            text.textContent = paths.map(p => p.text).join(' · ');
+            badge.title = paths.map(p => p.result.resultValue).join('\n');
+        }
+    } else if (swg.present && (!proxy || proxy.status === 'Passed' || proxy.status === 'NotRun')) {
         const pBadge = document.getElementById('sec-proxy-badge');
         const pIcon = document.getElementById('sec-proxy-badge-icon');
         const pText = document.getElementById('sec-proxy-badge-text');
@@ -2101,8 +2132,8 @@ function updateMapSecurityBar(lookup) {
     }
 
     // Overall bar background — any warning/fail?
-    const checks = [tls, proxy, dns];
-    const anyBad = checks.some(t => t && t.status !== 'Passed' && t.status !== 'NotRun' && t.status !== 'Pending' && t.status !== 'Skipped');
+    const checks = [tls, dns];
+    const anyBad = paths.some(p => p.warning) || checks.some(t => t && t.status !== 'Passed' && t.status !== 'NotRun' && t.status !== 'Pending' && t.status !== 'Skipped');
     if (bar) {
         bar.className = 'map-security-bar' + (anyBad ? ' has-warning' : '');
     }
@@ -2363,9 +2394,6 @@ function updateMapVpnOverlay(lookup) {
     const azureCard = document.getElementById('map-azure');
     if (!badge) return;
 
-    // Check all VPN/proxy test results — scanner L-TCP-07, CPC C-TCP-07, browser B-TCP-04
-    const tcpVpn = lookup['C-TCP-07'] || lookup['L-TCP-07'];
-    const udpVpn = lookup['C-UDP-07'] || lookup['L-UDP-07'];
     const routeAnalysis = lookup['B-TCP-04'];
 
     // Determine if VPN/proxy is in the path  
@@ -2373,77 +2401,10 @@ function updateMapVpnOverlay(lookup) {
     let vpnLabel = '';
     let vpnDetail = '';
 
-    if (tcpVpn && tcpVpn.status === 'Warning') {
-        const detail = tcpVpn.detailedInfo || '';
-        const lines = detail.split('\n');
-        const contradictoryDirectRoute = vpnWarningContradictsDirectRoute(tcpVpn, lookup);
-        const namedVpnCarriesTraffic = /VPN tunnel is carrying W365\/AVD traffic|RDP gateway[^\n]*routes via VPN interface/i.test(detail);
-
-        // Older scanners could call the Azure VM NIC "unrecognised" when a
-        // SASE adapter owned the default route, then identify that same NIC as
-        // the direct gateway path later in the test. Trust the endpoint route
-        // and do not draw the detected-but-non-intercepting VPN into the path.
-        vpnDetected = !contradictoryDirectRoute;
-
-        // 1. Specific VPN adapter (e.g. "Teleport", "Unifi Teleport VPN") — prefer this
-        //    so we show the actual product name rather than generic "VPN/SWG".
-        //    EXCLUDE Windows transition pseudo-interfaces (Teredo / isatap / 6to4) —
-        //    these are not VPN tunnels. Scanner v1.12.4+ filters them out, but older
-        //    scanner exports still contain them, so we re-filter here.
-        const TRANSITION_RE = /\b(Teredo|isatap|6to4)\b/i;
-        const vpnLine = namedVpnCarriesTraffic
-            ? lines.find(l => /VPN adapter detected:/i.test(l) && !TRANSITION_RE.test(l))
-            : null;
-        // 2. Specific SWG product lines — only match actual vendor names, NOT the
-        //    generic summary "W365 traffic may be routing through VPN/SWG".
-        const swgLine = lines.find(l => /(Zscaler|Netskope|GlobalProtect|Palo Alto|Cisco AnyConnect|NordVPN|OpenVPN|iboss|Forcepoint|GlobalSecureAccess|Cloudflare WARP)/i.test(l));
-        // 3. System proxy
-        const proxyLine = lines.find(l => /proxy detected|Proxy Server/i.test(l));
-
-        // If the only "VPN adapter" line in the test detail named a transition
-        // pseudo-interface AND no real SWG / proxy line exists, demote: the
-        // scanner flagged this as Warning but our filtered view sees nothing
-        // real. Falling back to vpnDetected=false lets the positive bypass
-        // banner run instead (so SASE-on-internet-only deployments aren't
-        // mis-labeled as "Teredo intercepting RDP").
-        const onlyTransition = !vpnLine && !swgLine && !proxyLine
-            && lines.some(l => /VPN adapter detected:/i.test(l) && TRANSITION_RE.test(l));
-        if (!vpnDetected || onlyTransition) {
-            vpnDetected = false;
-        } else if (vpnLine) {
-            // Parse: "ℹ VPN adapter detected: Teleport (Unifi Teleport VPN)"
-            const m = vpnLine.match(/VPN adapter detected:\s*(.+?)(?:\s*\(([^)]+)\))?\s*$/i);
-            if (m) {
-                // Prefer the longer/descriptive name in parens when it has more signal
-                const short = (m[1] || '').trim();
-                const descr = (m[2] || '').trim();
-                // Pick whichever looks like a product name (longer, contains letters)
-                if (descr && /[A-Za-z]{3,}/.test(descr) && descr.length > short.length) {
-                    vpnLabel = descr;
-                } else {
-                    vpnLabel = short || descr || 'VPN';
-                }
-            } else {
-                vpnLabel = 'VPN';
-            }
-            vpnDetail = `⚠ Traffic routed via ${vpnLabel}`;
-        } else if (swgLine) {
-            const swgMatch = swgLine.match(/(Zscaler|Netskope|GlobalProtect|Palo Alto|Cisco AnyConnect|NordVPN|OpenVPN|iboss|Forcepoint|GlobalSecureAccess|Cloudflare WARP)/i);
-            vpnLabel = swgMatch ? swgMatch[1] : 'SWG';
-            vpnDetail = `⚠ Traffic routed via ${vpnLabel}`;
-        } else if (proxyLine) {
-            const proxyMatch = proxyLine.match(/proxy.*?:\s*(.+)/i);
-            vpnLabel = proxyMatch ? proxyMatch[1].trim() : 'Proxy';
-            vpnDetail = `⚠ Traffic routed via ${vpnLabel}`;
-        } else {
-            // Generic: we know traffic is intercepted but can't name the product
-            vpnLabel = 'VPN/SWG';
-            vpnDetail = '⚠ RDP traffic not going direct';
-        }
-    }
+    const paths = rdpPathRows(lookup);
 
     // Also check browser-level route analysis for SWG indicators
-    if (!vpnDetected && routeAnalysis && routeAnalysis.status === 'Warning') {
+    if (!paths.length && !vpnDetected && routeAnalysis && routeAnalysis.status === 'Warning') {
         const info = routeAnalysis.detailedInfo || '';
         if (/Routed via:|security proxy|SWG|Zscaler|Netskope|GlobalProtect|globalsecureaccess/i.test(info)) {
             vpnDetected = true;
@@ -2563,21 +2524,10 @@ function updateMapVpnOverlay(lookup) {
         const ispText = (net && net.status === 'Passed') ? (net.resultValue || '') : '';
         const SASE_PROVIDERS = /(zscaler|netskope|cloudflare|globalsecureaccess|forcepoint|iboss|palo alto|cato\b)/i;
         const isSase = SASE_PROVIDERS.test(ispText);
-        const bypassRegex = /No W365\/AVD service traffic goes through the VPN tunnel|RDP traffic correctly bypasses it|UDP\/TURN traffic correctly bypasses it|routes direct via|Split-tunnelled \(direct\)/i;
-        const tcpBypass = tcpVpn && tcpVpn.status === 'Passed' && bypassRegex.test((tcpVpn.detailedInfo || '') + ' ' + (tcpVpn.resultValue || ''));
-
         if (rdpPill) {
-            if (tcpBypass) {
-                rdpPill.className = 'map-path-pill path-rdp';
-                rdpPill.innerHTML = '<span class="pp-icon">✓</span><span class="pp-text">'
-                    + '<span class="pp-label">RDP / TURN path</span>'
-                    + '<span class="pp-detail">Direct via Microsoft Azure backbone</span>'
-                    + '</span>';
-                rdpPill.title = 'Route-table check confirms W365 ranges (40.64.144.0/20, 51.5.0.0/16) and the RDP gateway IP route directly through the Cloud PC NIC — NOT through the SASE/proxy tunnel.';
-            } else {
-                rdpPill.className = 'map-path-pill hidden';
-                rdpPill.innerHTML = '';
-            }
+            rdpPill.className = 'map-path-pill path-rdp';
+            rdpPill.textContent = paths.length ? 'RDP: see routing evidence' : 'RDP: unverified';
+            rdpPill.title = paths.map(p => p.text).join('\n');
         }
         if (inetCard && inetLine) {
             if (isSase) {
@@ -2586,12 +2536,12 @@ function updateMapVpnOverlay(lookup) {
                 const asMatch = ispText.match(/AS\d+/i);
                 const asn = asMatch ? asMatch[0].toUpperCase() : '';
                 if (inetDetail) inetDetail.textContent = provider + (asn ? ` (${asn})` : '');
-                if (inetDetail2) inetDetail2.textContent = 'General internet — separate path';
+                if (inetDetail2) inetDetail2.textContent = 'General HTTPS egress';
                 if (inetDot) inetDot.setAttribute('fill', '#79c0ff');
                 if (inetAccent) inetAccent.style.background = 'linear-gradient(180deg, rgba(121,192,255,0.5), transparent)';
                 inetCard.classList.remove('hidden');
                 inetLine.classList.remove('hidden');
-                inetCard.title = `General-internet traffic from this Cloud PC egresses via ${provider}. RDP and TURN take a different path direct via Microsoft Azure backbone (see the green pill on the Azure card).`;
+                inetCard.title = `General HTTPS egress: ${provider}. This does not establish RDP routing.`;
             } else {
                 inetCard.classList.add('hidden');
                 inetLine.classList.add('hidden');
@@ -2599,156 +2549,23 @@ function updateMapVpnOverlay(lookup) {
         }
     }
 
-    // ── Summary banner under the map ──
-    // Pass through extra context so the banner can also render the positive
-    // "VPN/SWG detected but RDP correctly bypasses it" case computed in the
-    // else branch above.
-    updateMapVpnSummary(vpnDetected, vpnLabel, lookup, {
-        bypassConfirmed: typeof tcpBypass !== 'undefined' ? tcpBypass : false,
-        saseProvider: (typeof isSase !== 'undefined' && isSase && typeof ispText === 'string')
-            ? (ispText.match(/(zscaler|netskope|cloudflare|globalsecureaccess|forcepoint|iboss|palo alto|cato\b)/i) || [])[1]
-            : ''
-    });
+    updateMapVpnSummary(vpnDetected, vpnLabel, lookup);
 }
 
-// Build a human-readable banner summarising VPN/SWG egress path.
-function updateMapVpnSummary(vpnDetected, vpnLabel, lookup, ctx) {
-    ctx = ctx || {};
+function updateMapVpnSummary(vpnDetected, vpnLabel, lookup) {
     const el = document.getElementById('map-vpn-summary');
     if (!el) return;
-
-    // ── Positive case: VPN / SASE detected somewhere but RDP correctly bypasses ──
-    // Surfaces three signals as a single green banner so the user doesn't have to
-    // hunt through individual test results to confirm "this is OK".
-    //   1) tcpVpn (L/C-TCP-07) Passed with bypass language → real local VPN, RDP direct
-    //   2) SASE provider detected on C-LE-02 with route-table direct → SASE on internet only
-    if (!vpnDetected) {
-        const tcpVpn = lookup['C-TCP-07'] || lookup['L-TCP-07'];
-        const bypassRegex = /No W365\/AVD service traffic goes through the VPN tunnel|RDP traffic correctly bypasses it|UDP\/TURN traffic correctly bypasses it|routes direct via|Split-tunnelled \(direct\)/i;
-        const tcpBypass = !!ctx.bypassConfirmed || (tcpVpn && tcpVpn.status === 'Passed' && bypassRegex.test((tcpVpn.detailedInfo || '') + ' ' + (tcpVpn.resultValue || '')));
-        const saseRaw = ctx.saseProvider || '';
-        const saseProvider = saseRaw ? (saseRaw.charAt(0).toUpperCase() + saseRaw.slice(1).toLowerCase()) : '';
-
-        // Try to extract a specific local-VPN product name from the test detail so
-        // we can say "Cisco AnyConnect" instead of generic "VPN".
-        // IMPORTANT: exclude Windows transition pseudo-interfaces (Teredo / isatap /
-        // 6to4) — they show up as adapters but are NOT VPN tunnels. The scanner
-        // (v1.12.4+) filters them out, but older scanner builds will still surface
-        // them in the detail text, so we double-filter here as a safety net.
-        let localVpnLabel = '';
-        const TRANSITION_RE = /\b(Teredo|isatap|6to4)\b/i;
-        if (tcpVpn) {
-            const txt = (tcpVpn.detailedInfo || '') + ' ' + (tcpVpn.resultValue || '');
-            const m = txt.match(/(Zscaler|Netskope|GlobalProtect|Palo Alto|Cisco AnyConnect|NordVPN|OpenVPN|iboss|Forcepoint|GlobalSecureAccess|Cloudflare WARP|Tailscale|Teleport|WireGuard)/i);
-            if (m) localVpnLabel = m[1];
-            else if (/VPN adapter detected:\s*([^\n]+)/i.test(txt)) {
-                const a = txt.match(/VPN adapter detected:\s*([^\n]+)/i);
-                if (a) {
-                    const candidate = a[1].trim().replace(/\s*\(.*\)\s*$/, '');
-                    if (!TRANSITION_RE.test(candidate)) localVpnLabel = candidate;
-                }
-            } else if (/VPN is active/i.test(txt)) {
-                localVpnLabel = 'VPN';
-            }
-        }
-
-        // Headline product: prefer a real SASE provider over a local-VPN-adapter
-        // label. The SASE provider is detected from the actual public egress ISP,
-        // which is the strongest available signal; a VPN adapter line only proves
-        // an interface exists, not that it's the path traffic takes.
-        const headlineProduct = saseProvider || localVpnLabel;
-        if (tcpBypass && headlineProduct) {
-            const parts = [];
-            parts.push(`<span class="vpn-sum-icon">\u2705</span>`);
-            parts.push(`<span class="vpn-sum-title">${bidiIsolateHtml(headlineProduct)} detected, but RDP traffic correctly bypasses it</span>`);
-            parts.push(`<span class="vpn-sum-sep">\u2192</span>`);
-            parts.push(`<span class="vpn-sum-chip vpn-sum-chip-good">\u2713 RDP / TURN \u2014 direct via Azure backbone</span>`);
-            // Secondary chip: only add if it carries different information from the headline.
-            if (saseProvider && localVpnLabel && saseProvider.toLowerCase() !== localVpnLabel.toLowerCase()) {
-                parts.push(`<span class="vpn-sum-chip">\ud83d\udd12 ${bidiIsolateHtml(localVpnLabel)} adapter also present</span>`);
-            } else if (saseProvider && !localVpnLabel) {
-                parts.push(`<span class="vpn-sum-chip">\ud83c\udf10 General internet may use ${bidiIsolateHtml(saseProvider)}</span>`);
-            } else if (localVpnLabel && !saseProvider) {
-                parts.push(`<span class="vpn-sum-chip">\ud83d\udd12 Other traffic may use the ${bidiIsolateHtml(localVpnLabel)} tunnel</span>`);
-            }
-            el.className = 'map-vpn-summary ok';
-            el.innerHTML = parts.join(' ');
-            return;
-        }
-
-        el.classList.add('hidden');
-        el.innerHTML = '';
+    const paths = rdpPathRows(lookup);
+    if (paths.length) {
+        el.className = 'map-vpn-summary';
+        el.textContent = paths.map(p => p.text).join(' · ');
         return;
     }
 
-    // ── Narrative data points ──
-    // Cloud PC Azure region (from IMDS via scanner — authoritative)
-    let cpcRegion = '';
-    const imds = lookup['C-NET-01'];
-    const cpcLoc = lookup['C-LE-01'];
-    const regionFrom = (info) => {
-        const m = info && info.match(/Azure Region:\s*(\S+)/);
-        if (!m) return '';
-        const code = m[1];
-        const az = (typeof AZURE_REGIONS !== 'undefined')
-            ? AZURE_REGIONS.find(r => r.code === code) : null;
-        return az ? az.name : code;
-    };
-    cpcRegion = regionFrom(imds && imds.detailedInfo) || regionFrom(cpcLoc && cpcLoc.detailedInfo);
-
-    // Egress location & ISP from browser GeoIP — reflects the *actual* public exit
-    // when a VPN/SWG is active
-    const egressLoc = lookup['B-LE-01'];
-    const egressIsp = lookup['B-LE-02'];
-    const egressText = egressLoc && egressLoc.resultValue ? String(egressLoc.resultValue).trim() : '';
-    const ispText = egressIsp && egressIsp.resultValue ? String(egressIsp.resultValue).trim() : '';
-
-    // RD Gateway region — tells us which regional RDP infra the tunnel is steering to
-    let gwRegion = '';
-    const gwInfo = getRdGatewayRegion(lookup);
-    if (gwInfo && gwInfo.name) {
-        gwRegion = gwInfo.name;
-    } else {
-        const gwUsed = lookup['L-TCP-09'] || lookup['C-TCP-09'];
-        if (gwUsed && gwUsed.detailedInfo) {
-            const m = gwUsed.detailedInfo.match(/Location:\s*([^\n]+?)(?:\s{2,}|$)/);
-            if (m && !/GeoIP/i.test(m[0])) gwRegion = m[1].trim();
-        }
-    }
-
-    // ── Build the narrative line ──
-    const productLabel = vpnLabel && vpnLabel !== 'VPN/SWG' ? vpnLabel : 'VPN/SWG';
-    const parts = [];
-    parts.push(`<span class="vpn-sum-icon">⚠️</span>`);
-
-    let headline;
-    if (cpcRegion && egressText) {
-        headline = `Cloud PC is in <strong>${bidiIsolateHtml(cpcRegion)}</strong>, but RDP traffic is tunneled via <strong>${bidiIsolateHtml(productLabel)}</strong> and egresses the internet in <strong>${bidiIsolateHtml(egressText)}</strong>`;
-    } else if (cpcRegion) {
-        headline = `Cloud PC is in <strong>${bidiIsolateHtml(cpcRegion)}</strong>, but RDP traffic is tunneled via <strong>${bidiIsolateHtml(productLabel)}</strong>`;
-    } else if (egressText) {
-        headline = `RDP traffic is tunneled via <strong>${bidiIsolateHtml(productLabel)}</strong> and egresses the internet in <strong>${bidiIsolateHtml(egressText)}</strong>`;
-    } else {
-        headline = `RDP traffic is tunneled via <strong>${bidiIsolateHtml(productLabel)}</strong>`;
-    }
-    parts.push(`<span class="vpn-sum-title">${headline}</span>`);
-
-    // Consequence chip — which regional RDP infra the user is hitting as a result
-    if (gwRegion) {
-        parts.push(`<span class="vpn-sum-sep">→</span>`);
-        // The RD gateway follows the user's EGRESS, not the CPC region, so a
-        // gateway region differing from the CPC region is NOT inherently wrong —
-        // it is the expected consequence of the egress location. Keep the chip
-        // neutral/informational; genuine "distant egress" is surfaced on the
-        // RD Gateway card via measured RTT, not by CPC-region mismatch.
-        parts.push(`<span class="vpn-sum-chip">🎯 Using <strong>${bidiIsolateHtml(gwRegion)}</strong> RDP gateway</span>`);
-    }
-    if (ispText) {
-        parts.push(`<span class="vpn-sum-chip">🏢 ${bidiIsolateHtml(ispText)}</span>`);
-    }
-
     el.className = 'map-vpn-summary';
-    el.innerHTML = parts.join(' ');
+    el.textContent = vpnDetected
+        ? `${vpnLabel || 'Unusual HTTPS route'} â€” check gateway TCP and TURN UDP separately with the scanner.`
+        : '';
 }
 
 function escapeHtml(s) {

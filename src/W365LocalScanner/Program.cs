@@ -23,7 +23,7 @@ using Microsoft.Win32;
 
 namespace W365LocalScanner;
 
-class Program
+partial class Program
 {
     // ── Static field: are we running in Cloud PC mode? ──
     static bool _isCloudPcMode = false;
@@ -794,6 +794,9 @@ class Program
     static async Task RunSingleTest(TestDefinition test, List<TestResult> results)
     {
         var result = await RunSingleTestToResult(test);
+        if (test.Id is "L-TCP-07" or "C-TCP-07") _gatewayPath = result;
+        if (test.Id is "L-UDP-07" or "C-UDP-07") _relayPath = result;
+        if (test.Id is "L-UDP-03" or "C-UDP-03") _turnProbe = result.TurnProbe;
         results.Add(result);
         WriteStatusLine(result.Status, result.Duration);
     }
@@ -1325,379 +1328,7 @@ class Program
             .ToList();
     }
 
-    /// <summary>
-    /// Determines the local IP the OS would use to reach a given target, then checks
-    /// whether that IP belongs to any of the supplied VPN adapter interfaces.
-    /// Returns (routedViaVpn, localIp, matchedAdapterName).
-    /// </summary>
-    static (bool routedViaVpn, string localIp, string? adapterName) CheckIfRoutedViaVpn(
-        IPAddress targetIp, IEnumerable<NetworkInterface> vpnAdapters)
-    {
-        try
-        {
-            // Connect a UDP socket (no data sent) — the OS binds the local interface it would route through
-            using var sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-            sock.Connect(targetIp, 443);
-            var localIp = ((IPEndPoint)sock.LocalEndPoint!).Address;
-
-            // Collect all unicast IPs from VPN adapters
-            foreach (var vpn in vpnAdapters)
-            {
-                var vpnIps = vpn.GetIPProperties().UnicastAddresses
-                    .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
-                    .Select(a => a.Address);
-
-                if (vpnIps.Any(ip => ip.Equals(localIp)))
-                    return (true, localIp.ToString(), vpn.Name);
-            }
-
-            return (false, localIp.ToString(), null);
-        }
-        catch
-        {
-            // If routing check fails, we can't confirm split tunnel — stay conservative
-            return (true, "unknown", null);
-        }
-    }
-
-    /// <summary>
-    /// Returns a comma-separated list of IPv4 addresses assigned to a network adapter.
-    /// </summary>
-    static string GetAdapterIps(NetworkInterface adapter)
-    {
-        try
-        {
-            return string.Join(", ", adapter.GetIPProperties().UnicastAddresses
-                .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
-                .Select(a => a.Address.ToString()));
-        }
-        catch { return ""; }
-    }
-
-    /// <summary>
-    /// Parses the IPv4 routing table and checks which routes cover the key W365/AVD
-    /// service CIDR ranges, reporting whether each range is routed via VPN or direct.
-    /// </summary>
-    /// <summary>
-    /// Parses the IPv4 routing table and checks which routes cover the key W365/AVD
-    /// service CIDR ranges. Returns:
-    ///   vpnCaught — sub-CIDRs that egress via a *recognised* VPN adapter, and
-    ///   diverted  — sub-CIDRs that egress via an interface that is neither the
-    ///               primary physical egress nor a recognised VPN adapter (i.e. a
-    ///               tunnel whose adapter name we couldn't classify).
-    /// Both empty = the whole range routes direct.
-    /// </summary>
-    static (List<string> vpnCaught, List<string> diverted) ProbeAvdServiceRanges(IList<NetworkInterface> vpnAdapters, StringBuilder sb, HashSet<string>? offendingIfIps = null)
-    {
-        var vpnCaughtRanges = new List<string>();
-        var divertedRanges = new List<string>();
-        try
-        {
-            // Collect VPN adapter interface IPs
-            var vpnIfIps = new HashSet<string>();
-            foreach (var vpn in vpnAdapters)
-                foreach (var addr in vpn.GetIPProperties().UnicastAddresses)
-                    if (addr.Address.AddressFamily == AddressFamily.InterNetwork)
-                        vpnIfIps.Add(addr.Address.ToString());
-
-            // Determine the PRIMARY physical egress interface (the one the OS uses
-            // to reach the general internet). Any W365 route that egresses on a
-            // different, non-VPN-named interface is "diverted" — likely an
-            // unrecognised tunnel. If we cannot determine the primary egress
-            // (offline, etc.) we leave the set empty and skip the diverted check
-            // to avoid false positives.
-            var primaryEgressIps = GetPrimaryEgressIfIps();
-
-            // Parse routing table
-            var psi = new ProcessStartInfo("route", "print -4")
-            {
-                RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true
-            };
-            using var proc = Process.Start(psi);
-            var output = proc!.StandardOutput.ReadToEnd();
-            proc.WaitForExit();
-
-            var routes = ParseRouteTable(output);
-            if (routes.Count == 0) { sb.AppendLine("\n  Could not parse routing table"); return (vpnCaughtRanges, divertedRanges); }
-
-            // Target ranges
-            var targets = new (string label, uint netAddr, int prefixLen)[]
-            {
-                ("40.64.144.0/20", IpToUint32(IPAddress.Parse("40.64.144.0")), 20),
-                ("51.5.0.0/16",    IpToUint32(IPAddress.Parse("51.5.0.0")),    16),
-            };
-
-            sb.AppendLine("\n  W365/AVD service range routing (from routing table):");
-
-            var fullyDirectRanges = new List<string>();   // entire prefix routes direct
-            var partiallyCaught   = new List<string>();    // prefix has SOME sub-range via VPN
-            var divertedNotes     = new List<string>();    // prefix has a diverted (unrecognised) egress
-
-            foreach (var (label, netAddr, prefixLen) in targets)
-            {
-                uint rangeStart = netAddr;
-                uint rangeEnd   = prefixLen == 0 ? 0xFFFFFFFF : netAddr | (0xFFFFFFFF >> prefixLen);
-
-                // Exclude the prefix's NETWORK and directed-BROADCAST addresses
-                // from the capture sweep — neither is a usable AVD unicast
-                // endpoint. The directed broadcast is the all-ones HOST address of
-                // the prefix (e.g. 40.64.159.255 for 40.64.144.0/20, NOT always
-                // x.x.255.255). Windows auto-creates an on-link /32 "Local" route
-                // for that broadcast on every subnet a VPN advertises; that /32
-                // wins LPM over the direct exclusion route,
-                // so counting it as "carried via VPN" is a false positive that
-                // flips the whole verdict to "Intercepting RDP traffic" even
-                // though no W365 session traffic ever targets the broadcast.
-                uint sweepStart = rangeStart;
-                uint sweepEnd   = rangeEnd;
-                if (prefixLen is > 0 and <= 30 && rangeEnd > rangeStart + 1)
-                {
-                    sweepStart = rangeStart + 1;
-                    sweepEnd   = rangeEnd - 1;
-                }
-
-                // Exact longest-prefix-match sweep across the WHOLE prefix so a
-                // partial tunnel capture (a VPN route that covers only part of the
-                // range, possibly excluding the network address) can never be
-                // missed. The winning route for an address only changes at the
-                // start of a route that intersects the range (and just after one
-                // ends), so evaluating LPM at each such breakpoint classifies
-                // 100% of the range without enumerating every address.
-                var breakpoints = new SortedSet<uint> { sweepStart };
-                foreach (var rt in routes)
-                {
-                    uint rMask = rt.prefixLen == 0 ? 0 : 0xFFFFFFFF << (32 - rt.prefixLen);
-                    uint rStart = rt.dest;
-                    uint rEnd   = rt.prefixLen == 0 ? 0xFFFFFFFF : rt.dest | ~rMask;
-                    if (rEnd < sweepStart || rStart > sweepEnd) continue; // no overlap
-                    if (rStart > sweepStart) breakpoints.Add(rStart);
-                    if (rEnd < sweepEnd)     breakpoints.Add(rEnd + 1);
-                }
-
-                var bpList = breakpoints.Where(b => b >= sweepStart && b <= sweepEnd)
-                                        .OrderBy(b => b).ToList();
-
-                // Classify each contiguous segment by its winning route, merging
-                // adjacent segments that share the same verdict AND egress interface.
-                //   kind 0 = direct (primary physical egress)
-                //   kind 1 = recognised VPN adapter
-                //   kind 2 = diverted: egresses on a non-primary, non-VPN interface
-                //            (likely a tunnel whose adapter name we can't classify)
-                var segments = new List<(uint start, uint end, int kind, RouteEntry? route)>();
-                for (int i = 0; i < bpList.Count; i++)
-                {
-                    uint segStart = bpList[i];
-                    uint segEnd   = (i + 1 < bpList.Count) ? bpList[i + 1] - 1 : sweepEnd;
-                    var win = FindBestRoute(routes, segStart);
-                    int kind = ClassifyEgress(win, vpnIfIps, primaryEgressIps);
-
-                    if (segments.Count > 0)
-                    {
-                        var prev = segments[^1];
-                        if (prev.kind == kind && prev.end + 1 == segStart
-                            && (prev.route?.ifIp) == (win?.ifIp))
-                        {
-                            segments[^1] = (prev.start, segEnd, kind, prev.route);
-                            continue;
-                        }
-                    }
-                    segments.Add((segStart, segEnd, kind, win));
-                }
-
-                var vpnSegments      = segments.Where(s => s.kind == 1).ToList();
-                var divertedSegments = segments.Where(s => s.kind == 2).ToList();
-                var directSegments   = segments.Where(s => s.kind == 0 && s.route.HasValue).ToList();
-                bool noRoute         = segments.All(s => !s.route.HasValue);
-
-                // Anything NOT on the primary direct path is "not bypassed".
-                var notBypassedSegments = segments.Where(s => s.kind == 1 || s.kind == 2).ToList();
-
-                // Record the egress interface IP of every off-direct-path segment so
-                // the caller can attribute the capture to a SPECIFIC tunnel when more
-                // than one VPN adapter is active (multi-tunnel scenarios).
-                if (offendingIfIps != null)
-                    foreach (var s in notBypassedSegments)
-                        if (s.route.HasValue && !string.IsNullOrEmpty(s.route.Value.ifIp))
-                            offendingIfIps.Add(s.route.Value.ifIp);
-
-                // Build the precise CIDR lists for what is / isn't bypassed.
-                var vpnCidrs      = vpnSegments.SelectMany(s => IntervalToCidrs(s.start, s.end)).ToList();
-                var divertedCidrs = divertedSegments.SelectMany(s => IntervalToCidrs(s.start, s.end)).ToList();
-                var notBypassedCidrs = notBypassedSegments.SelectMany(s => IntervalToCidrs(s.start, s.end)).ToList();
-                var directCidrs   = directSegments.SelectMany(s => IntervalToCidrs(s.start, s.end)).ToList();
-
-                if (notBypassedSegments.Count == 0)
-                {
-                    // Entire prefix routes direct (or has no route at all).
-                    if (noRoute)
-                        sb.AppendLine($"    ? {label}: no matching route found");
-                    else
-                    {
-                        var r = directSegments[0].route!.Value;
-                        sb.AppendLine($"    \u2714 {label}: ENTIRE range routed direct (e.g. via {r.gateway}, if {r.ifIp}, metric {r.metric})");
-                        fullyDirectRanges.Add(label);
-                    }
-                }
-                else if (directSegments.Count == 0)
-                {
-                    // The whole prefix is captured off the direct path.
-                    var capLabel = vpnSegments.Count > 0 && divertedSegments.Count == 0 ? "VPN tunnel"
-                                 : divertedSegments.Count > 0 && vpnSegments.Count == 0 ? "an unrecognised non-primary interface"
-                                 : "VPN tunnel / diverted interface";
-                    var r = notBypassedSegments[0].route!.Value;
-                    sb.AppendLine($"    \u26A0 {label}: ENTIRE range routed via {capLabel} (via {r.gateway}, if {r.ifIp}, metric {r.metric})");
-                    sb.AppendLine($"        \u26A0 NOT bypassed (all off the direct path): {label}");
-                    foreach (var s in divertedSegments)
-                        sb.AppendLine($"          diverted: {Uint32ToIp(s.start)}\u2013{Uint32ToIp(s.end)} (route {s.route!.Value.destStr}/{s.route.Value.prefixLen} via {s.route.Value.gateway}, if {s.route.Value.ifIp}) \u2014 interface not a named VPN; verify it is not a tunnel");
-                    foreach (var c in vpnCidrs) vpnCaughtRanges.Add(c);
-                    foreach (var c in divertedCidrs) { divertedRanges.Add(c); divertedNotes.Add(label); }
-                }
-                else
-                {
-                    // PARTIAL — some of the prefix leaks off the direct path.
-                    // Spell out exactly which sub-CIDRs are not bypassed.
-                    sb.AppendLine($"    \u26A0 {label}: PARTIALLY routed off the direct path \u2014 split is incomplete");
-                    sb.AppendLine($"        \u26A0 NOT bypassed: {string.Join(", ", notBypassedCidrs)}");
-                    sb.AppendLine($"        \u2714 bypassed (direct): {string.Join(", ", directCidrs)}");
-                    foreach (var s in vpnSegments)
-                    {
-                        var r = s.route!.Value;
-                        sb.AppendLine($"          via VPN: {Uint32ToIp(s.start)}\u2013{Uint32ToIp(s.end)} (route {r.destStr}/{r.prefixLen} via {r.gateway}, if {r.ifIp}, metric {r.metric})");
-                    }
-                    foreach (var s in divertedSegments)
-                    {
-                        var r = s.route!.Value;
-                        sb.AppendLine($"          diverted: {Uint32ToIp(s.start)}\u2013{Uint32ToIp(s.end)} (route {r.destStr}/{r.prefixLen} via {r.gateway}, if {r.ifIp}, metric {r.metric}) \u2014 interface not a named VPN; verify it is not a tunnel");
-                    }
-                    // Record the precise captured CIDRs so the verdict reflects the leak.
-                    foreach (var c in vpnCidrs)
-                        vpnCaughtRanges.Add($"{c} (within {label})");
-                    foreach (var c in divertedCidrs)
-                        divertedRanges.Add($"{c} (within {label})");
-                    if (vpnSegments.Count > 0) partiallyCaught.Add(label);
-                    if (divertedSegments.Count > 0) divertedNotes.Add(label);
-                }
-            }
-
-            // Summary
-            sb.AppendLine();
-            if (vpnCaughtRanges.Count > 0 || divertedRanges.Count > 0)
-            {
-                if (vpnCaughtRanges.Count > 0)
-                    sb.AppendLine($"  \u26A0 VPN tunnel is carrying W365/AVD traffic for: {string.Join(", ", vpnCaughtRanges)}");
-                if (divertedRanges.Count > 0)
-                    sb.AppendLine($"  \u26A0 W365/AVD traffic egresses via an UNRECOGNISED non-primary interface for: {string.Join(", ", divertedRanges)} \u2014 this is not your direct internet path; confirm whether it is a VPN/SWG tunnel.");
-                if (fullyDirectRanges.Count > 0)
-                    sb.AppendLine($"  \u2714 Fully split-tunnelled (direct) for: {string.Join(", ", fullyDirectRanges)}");
-                if (partiallyCaught.Count > 0 || divertedNotes.Count > 0)
-                {
-                    var incomplete = partiallyCaught.Concat(divertedNotes).Distinct().ToList();
-                    sb.AppendLine($"  \u26A0 Split tunnelling is INCOMPLETE for: {string.Join(", ", incomplete)} \u2014 add the CIDRs listed above to the VPN/SWG bypass/exclude list.");
-                }
-            }
-            else
-            {
-                sb.AppendLine($"  \u2714 No W365/AVD service traffic goes through the VPN tunnel");
-            }
-        }
-        catch (Exception ex)
-        {
-            sb.AppendLine($"\n  Could not analyze routing table: {ex.Message}");
-        }
-        return (vpnCaughtRanges, divertedRanges);
-    }
-
-    /// <summary>
-    /// Classifies the egress of a winning route: 0 = direct (primary physical
-    /// egress / unknown-but-not-diverted), 1 = recognised VPN adapter,
-    /// 2 = diverted (a specific route egressing on a non-primary, non-VPN
-    /// interface — likely an unrecognised tunnel). The diverted check is
-    /// suppressed when the primary egress is unknown, when the winning route is
-    /// the default route, or when the egress is loopback/link-local — to keep
-    /// false positives near zero.
-    /// </summary>
-    static int ClassifyEgress(RouteEntry? win, HashSet<string> vpnIfIps, HashSet<string> primaryEgressIps)
-    {
-        if (!win.HasValue) return 0;
-        var r = win.Value;
-        if (vpnIfIps.Contains(r.ifIp)) return 1;
-        if (primaryEgressIps.Count == 0) return 0;           // can't determine primary — don't guess
-        if (primaryEgressIps.Contains(r.ifIp)) return 0;     // on the direct path
-        if (r.prefixLen == 0) return 0;                      // default route — not a specific injection
-        if (r.ifIp.StartsWith("169.254.") || r.ifIp == "127.0.0.1" || r.ifIp == "0.0.0.0") return 0;
-        return 2;                                            // specific route, off the primary, not a named VPN
-    }
-
-    /// <summary>
-    /// Returns the set of IPv4 addresses on the interface the OS uses to reach the
-    /// general internet (the "primary" egress). Used to distinguish a direct path
-    /// from a diverted/tunnelled one. Empty set = could not determine.
-    /// </summary>
-    static HashSet<string> GetPrimaryEgressIfIps()
-    {
-        var set = new HashSet<string>();
-        AddRouteEgressAdapterIps(set, IPAddress.Parse("8.8.8.8"));
-
-        // A SASE/VPN can own the general-internet default route while W365 is
-        // correctly excluded onto the VM's Azure NIC. On a VM already proven by
-        // IMDS, the interface Windows selects for the Azure fabric endpoint is
-        // therefore also an authoritative direct path.
-        if (_azureVmRegion != null)
-            AddRouteEgressAdapterIps(set, IPAddress.Parse("169.254.169.254"));
-
-        return set;
-    }
-
-    static void AddRouteEgressAdapterIps(HashSet<string> set, IPAddress target)
-    {
-        try
-        {
-            using var sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-            sock.Connect(target, 443); // no packets sent; just selects the route
-            var localIp = ((IPEndPoint)sock.LocalEndPoint!).Address.ToString();
-            set.Add(localIp);
-
-            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                var ips = ni.GetIPProperties().UnicastAddresses
-                    .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
-                    .Select(a => a.Address.ToString()).ToList();
-                if (ips.Contains(localIp))
-                    foreach (var ip in ips) set.Add(ip);
-            }
-        }
-        catch { /* unavailable route — retain any other direct-path evidence */ }
-    }
-
-    record struct RouteEntry(uint dest, int prefixLen, string gateway, string ifIp, int metric, string destStr);
-
-    static List<RouteEntry> ParseRouteTable(string routePrintOutput)
-    {
-        var routes = new List<RouteEntry>();
-        // Parse locale-independently: skip header/separator lines and detect route data
-        // by checking whether the first field is a valid IPv4 address.
-        foreach (var rawLine in routePrintOutput.Split('\n'))
-        {
-            var line = rawLine.Trim();
-            if (line.StartsWith("=") || string.IsNullOrWhiteSpace(line)) continue;
-
-            // Fields: NetworkDestination  Netmask  Gateway  Interface  Metric
-            var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length < 5) continue;
-
-            if (!IPAddress.TryParse(parts[0], out var dest) || dest.AddressFamily != AddressFamily.InterNetwork) continue;
-            if (!IPAddress.TryParse(parts[1], out var mask) || mask.AddressFamily != AddressFamily.InterNetwork) continue;
-
-            uint destUint = IpToUint32(dest);
-            uint maskUint = IpToUint32(mask);
-            int prefix = MaskToPrefixLen(maskUint);
-
-            if (!int.TryParse(parts[4], out int metric)) metric = 0;
-
-            routes.Add(new RouteEntry(destUint, prefix, parts[2], parts[3], metric, parts[0]));
-        }
-        return routes;
-    }
+    internal record struct RouteEntry(uint dest, int prefixLen, string gateway, string ifIp, int metric, string destStr, uint index);
 
     static RouteEntry? FindBestRoute(List<RouteEntry> routes, uint destIp)
     {
@@ -1937,7 +1568,7 @@ class Program
 
             // ── Cloud PC RDP Egress Validation ──
             new("C-NET-01", "Azure IMDS Metadata", "Reads VM metadata from Azure Instance Metadata Service", "cloudpc-env", RunCpcImdsMetadata),
-            new("C-NET-02", "RDP Egress in Azure", "Checks that RDP traffic to Gateway/TURN stays within Azure", "cloudpc-tcp", RunCpcRdpEgressInAzure),
+            new("C-NET-02", "RDP path summary", "Summarizes gateway and TURN evidence from this host", "cloudpc-tcp", RunCpcRdpEgressInAzure),
 
             // ── Azure Fabric (WireServer + IMDS) ──
             // Probes that surface third-party EDR / WFP / proxy / NSG interference with the
@@ -5304,7 +4935,8 @@ class Program
                 }
             }
         }
-        catch { /* best-effort */ }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+        { lines.Add($"mstsc settings unavailable: {ex.GetType().Name}"); }
 
         // 2. Windows App / AVD store client — stores proxy under Packages
         //    (Microsoft.Windows365 / Microsoft.RemoteDesktop). The packaged
@@ -5326,11 +4958,12 @@ class Program
                 {
                     var v = k.GetValue(name);
                     if (v != null && !string.IsNullOrWhiteSpace(v.ToString()))
-                        lines.Add($"⚠ {root}\\{name}={v}");
+                        lines.Add($"{root}\\{name} configured");
                 }
             }
         }
-        catch { /* best-effort */ }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+        { lines.Add($"Client settings unavailable: {ex.GetType().Name}"); }
 
         // 3. Global machine-wide RDP policy — HKLM\SOFTWARE\Policies\Microsoft\
         //    Windows NT\Terminal Services holds admin-deployed proxy overrides.
@@ -5343,14 +4976,12 @@ class Program
                 foreach (var name in new[] { "fUseProxy", "ProxyName", "ProxyType" })
                 {
                     var v = pol.GetValue(name);
-                    if (v != null) lines.Add($"⚠ Policy: {name}={v}");
+                    if (v != null) lines.Add($"Policy: {name} configured");
                 }
             }
         }
-        catch { /* best-effort */ }
-
-        if (lines.Count == 0)
-            lines.Add("✓ No RDP-client-specific proxy overrides found");
+        catch (Exception ex) when (ex is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+        { lines.Add($"Machine policy unavailable: {ex.GetType().Name}"); }
 
         return lines;
     }
@@ -5433,6 +5064,7 @@ class Program
     {
         // VPN clients
         ("PanGPS",                    "Palo Alto GlobalProtect",           "GlobalProtect",       "",           false),
+        ("PanGPA",                    "GlobalProtect user agent",          "GlobalProtect",       "",           false),
         ("vpnagent",                  "Cisco AnyConnect / Secure Client",  "AnyConnect",          "",           false),
         ("acwebsecagent",             "Cisco AnyConnect Web Security",     "Web Security",        "",           false),
         ("FortiSSLVPNdaemon",         "FortiClient SSL VPN",               "FortiClient",         "",           false),
@@ -5443,6 +5075,7 @@ class Program
         // SWG / proxy / secure-access agents
         ("ZscalerService",            "Zscaler",                           "Zscaler",             "",           false),
         ("ZSATunnel",                 "Zscaler Tunnel",                    "Zscaler",             "",           false),
+        ("ZSAService",                "Zscaler Client Connector",          "Zscaler",             "",           false),
         ("stAgentSvc",                "Netskope",                          "Netskope",            "",           false),
         ("warp-svc",                  "Cloudflare WARP",                   "Cloudflare WARP",     "",           false),
         ("acumbrellaagent",           "Cisco Umbrella",                    "Umbrella",            "",           false),
@@ -5713,472 +5346,6 @@ class Program
     static Task<TestResult> RunCpcNetworkStackAgents()
         => Task.FromResult(BuildNetworkStackAgents("C-LE-05", "Network Stack Agents (Cloud PC)", "cloudpc-env"));
 
-    static async Task<TestResult> RunProxyVpnDetection()
-    {
-        var result = new TestResult { Id = "L-TCP-07", Name = "Proxy / VPN / SWG Detection", Category = "tcp" };
-        try
-        {
-            var sb = new StringBuilder();
-            var issues = new List<string>();     // Confirmed to intercept RDP traffic
-            var detected = new List<string>();   // Present on system but RDP bypasses them
-
-            // Discover the actual RDP gateway for accurate probing
-            var (gwHost, _) = await DiscoverRdpGatewayFromAfd();
-            var probeHost = gwHost ?? "rdweb.wvd.microsoft.com";
-            if (gwHost != null)
-                sb.AppendLine($"Probing discovered RDP gateway: {gwHost}\n");
-            else
-                sb.AppendLine("⚠ Could not discover RDP gateway — probing rdweb.wvd.microsoft.com as fallback\n");
-
-            // System proxy — check against the actual RDP gateway
-            // Wrapped in Task.Run with timeout because GetProxy() can trigger slow WPAD
-            // auto-discovery through VPN tunnels (e.g. resolving wpad.corp.microsoft.com)
-            var testUri = new Uri($"https://{probeHost}");
-            try
-            {
-                var proxyCheckTask = Task.Run(() =>
-                {
-                    var p = WebRequest.GetSystemWebProxy();
-                    return p.GetProxy(testUri);
-                });
-                if (await Task.WhenAny(proxyCheckTask, Task.Delay(10000)) == proxyCheckTask)
-                {
-                    var proxyUri = proxyCheckTask.Result;
-                    if (proxyUri != null && proxyUri != testUri)
-                    {
-                        issues.Add($"System proxy: {proxyUri}");
-                        sb.AppendLine($"⚠ System proxy detected for {probeHost}: {proxyUri}");
-                    }
-                    else
-                    {
-                        sb.AppendLine($"✓ No system proxy configured for {probeHost}");
-                    }
-                }
-                else
-                {
-                    sb.AppendLine($"⚠ System proxy check timed out (WPAD auto-discovery may be slow through VPN)");
-                }
-            }
-            catch { sb.AppendLine("Could not check system proxy"); }
-
-            // WinHTTP proxy — read from registry (locale-independent)
-            try
-            {
-                // The WinHttpSettings binary value at offset 8 contains proxy flags:
-                // 0x01 = direct access, 0x03 = manual proxy configured
-                // Alternatively, the DefaultConnectionSettings value works the same way.
-                bool winHttpProxyDetected = false;
-                string winHttpDetail = "";
-                using var connKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\Connections");
-                var winHttpBytes = connKey?.GetValue("WinHttpSettings") as byte[];
-                if (winHttpBytes != null && winHttpBytes.Length > 8)
-                {
-                    // Byte 8 is the flags: bit 0x02 means manual proxy is set
-                    if ((winHttpBytes[8] & 0x02) != 0)
-                    {
-                        winHttpProxyDetected = true;
-                        // Bytes 12..12+N contain the proxy string (length at offset 12, string at 12+4)
-                        if (winHttpBytes.Length > 15)
-                        {
-                            int proxyLen = BitConverter.ToInt32(winHttpBytes, 12);
-                            if (proxyLen > 0 && winHttpBytes.Length >= 16 + proxyLen)
-                                winHttpDetail = System.Text.Encoding.ASCII.GetString(winHttpBytes, 16, proxyLen);
-                        }
-                    }
-                }
-
-                if (winHttpProxyDetected)
-                {
-                    issues.Add("WinHTTP proxy configured");
-                    sb.AppendLine($"⚠ WinHTTP proxy configured: {winHttpDetail}");
-                }
-                else
-                {
-                    sb.AppendLine("✓ WinHTTP: Direct access (no proxy)");
-                }
-            }
-            catch { sb.AppendLine("Could not check WinHTTP proxy"); }
-
-            // Environment variables
-            var envVars = new[] { "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY" };
-            foreach (var v in envVars)
-            {
-                var val = Environment.GetEnvironmentVariable(v);
-                if (!string.IsNullOrEmpty(val))
-                {
-                    issues.Add($"{v}={val}");
-                    sb.AppendLine($"⚠ Environment: {v}={val}");
-                }
-            }
-
-            // ── RDP client-specific proxy config ──
-            // The MSRDC / Windows App / mstsc clients each have their own proxy
-            // knobs. What the system-wide proxy says is only a default — the
-            // client can override it and bypass will differ accordingly. Report
-            // the RDP-client view explicitly so operators can distinguish
-            // "system is configured for a proxy" from "the RDP client will
-            // actually use the proxy".
-            try
-            {
-                var rdpProxy = InspectRdpClientProxyConfig();
-                if (rdpProxy.Count > 0)
-                {
-                    sb.AppendLine();
-                    sb.AppendLine("RDP client proxy configuration:");
-                    foreach (var line in rdpProxy) sb.AppendLine($"  {line}");
-                    // Only promote to issues if the RDP client has a non-direct setting
-                    if (rdpProxy.Any(l => l.StartsWith("⚠", StringComparison.Ordinal)))
-                        issues.Add("RDP client proxy override");
-                }
-            }
-            catch (Exception ex)
-            {
-                sb.AppendLine($"  Could not inspect RDP client proxy config: {ex.Message}");
-            }
-
-            // ── Live CONNECT probe through detected proxy ──
-            // If the system proxy is configured for the RDP gateway, prove it
-            // actually works by opening a real HTTP CONNECT tunnel through it.
-            // This catches the common "proxy is declared but blocks AVD FQDNs"
-            // failure that otherwise only surfaces mid-RDP-session as a hang.
-            try
-            {
-                var systemProxy = WebRequest.GetSystemWebProxy();
-                var proxyForRdp = systemProxy?.GetProxy(testUri);
-                if (proxyForRdp != null && proxyForRdp != testUri)
-                {
-                    sb.AppendLine();
-                    sb.AppendLine($"Live proxy verification ({proxyForRdp.Host}:{proxyForRdp.Port}):");
-                    var verify = await ProbeProxyConnectAsync(proxyForRdp, probeHost, 443, TimeSpan.FromSeconds(8));
-                    sb.AppendLine($"  {verify.Message}");
-                    if (!verify.Ok)
-                    {
-                        issues.Add($"Proxy CONNECT to {probeHost}:443 failed");
-                        // Remediation URL already set below when issues.Count > 0
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                sb.AppendLine($"  Live proxy verification skipped: {ex.Message}");
-            }
-
-            // ── DNS-layer interception check (SWG DNS hijack) ──
-            // The routing-table analysis below is structurally blind to SWGs
-            // (e.g. Global Secure Access, Zscaler, Netskope) that acquire traffic
-            // by hijacking DNS + capturing the flow with WFP filters BELOW the
-            // routing table, rather than by injecting routes. Such an SWG returns
-            // a synthetic/relay IP for the FQDN; that IP then follows the normal
-            // default route, so a route-only check reports "direct" — a false green.
-            //
-            // The deterministic, vendor-agnostic signal: the W365 RDP gateway and
-            // TURN relay have KNOWN published service ranges. We do NOT assume any
-            // particular SWG synthetic range (those vary by vendor/tenant/version).
-            // Instead we resolve the FQDN we KNOW must land in 40.64.144.0/20 (RDP
-            // gateway) or 51.5.0.0/16 (TURN relay); if it resolves OUTSIDE that
-            // range, DNS is being rewritten and the flow is captured at the
-            // DNS/WFP layer — which the route check cannot see.
-            bool dnsHijackDetected = false;
-            try
-            {
-                var dnsTargets = new List<(string fqdn, uint net, int prefix, string rangeText, string label)>();
-                if (gwHost != null)
-                    dnsTargets.Add((gwHost, IpToUint32(IPAddress.Parse("40.64.144.0")), 20, "40.64.144.0/20", "RDP gateway"));
-                dnsTargets.Add(("world.relay.avd.microsoft.com", IpToUint32(IPAddress.Parse("51.5.0.0")), 16, "51.5.0.0/16", "TURN relay"));
-
-                sb.AppendLine();
-                sb.AppendLine("DNS integrity (expected-range check — catches SWG DNS hijacking):");
-                foreach (var (fqdn, net, prefix, rangeText, label) in dnsTargets)
-                {
-                    try
-                    {
-                        var addrs = Dns.GetHostAddresses(fqdn);
-                        var v4 = addrs.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
-                        if (v4 == null)
-                        {
-                            sb.AppendLine($"  {label} {fqdn}: no IPv4 answer — check skipped");
-                            continue;
-                        }
-                        uint expStart = net;
-                        uint expEnd = prefix == 0 ? 0xFFFFFFFF : net | (0xFFFFFFFF >> prefix);
-                        uint ipU = IpToUint32(v4);
-                        if (ipU >= expStart && ipU <= expEnd)
-                        {
-                            sb.AppendLine($"  ✓ {label} {fqdn} → {v4} is within its expected range {rangeText} (DNS not hijacked)");
-                        }
-                        else
-                        {
-                            // Outside this build's hard-coded range. Before crying
-                            // "hijack", corroborate against the authoritative,
-                            // self-updating Azure Service Tags WindowsVirtualDesktop
-                            // table (_wvdSubnets): AVD adds gateway/relay ranges over
-                            // time that the hard-coded CIDR doesn't know about. A
-                            // genuine SWG synthetic IP (private / CGNAT / vendor range)
-                            // is NEVER in that table, so a service-tag hit means a
-                            // legitimate (newer) Microsoft range — NOT a hijack. Only
-                            // flag when the IP is in NEITHER. If the table failed to
-                            // load (offline), LookupWvdRegionFromServiceTags returns
-                            // null and we fall back to the hard-coded-range verdict.
-                            var stRegion = LookupWvdRegionFromServiceTags(v4);
-                            if (stRegion != null)
-                            {
-                                sb.AppendLine($"  ✓ {label} {fqdn} → {v4} is outside the hard-coded {rangeText} but IS a published AVD service-tag range (region {stRegion}) — legitimate, not a hijack.");
-                            }
-                            else
-                            {
-                                dnsHijackDetected = true;
-                                issues.Add($"DNS hijack: {label} {fqdn} resolves to {v4} (outside {rangeText} and not in any AVD service tag)");
-                                sb.AppendLine($"  ⚠ {label} {fqdn} → {v4} is OUTSIDE its expected range {rangeText} AND not in any published AVD service-tag range.");
-                                sb.AppendLine($"      DNS is being rewritten — the FQDN is pointed at a synthetic/relay IP by an SWG (e.g. Global Secure Access, Zscaler). The traffic is captured at the DNS/WFP layer, BELOW the routing table, so the route-based bypass check cannot see it. RDP traffic for this endpoint is being intercepted regardless of what the routing table shows.");
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        sb.AppendLine($"  {label} {fqdn}: resolution failed — {ex.Message}");
-                    }
-                }
-            }
-            catch { /* non-critical: route checks below still run */ }
-
-            // VPN adapters — detect presence, then check if RDP traffic actually routes through them
-            var vpnAdapters = FindVpnAdapters();
-            // Hoisted so the post-detection summary block (below) can tell whether
-            // we positively confirmed RDP-gateway bypass via the routing table.
-            bool rdpGwDirect = false;
-
-            if (vpnAdapters.Count > 0)
-            {
-                // List VPN adapters found — tracked as detections, promoted to issues only if routing confirms interception
-                foreach (var vpn in vpnAdapters)
-                {
-                    var vpnIpList = GetAdapterIps(vpn);
-                    detected.Add($"VPN: {vpn.Name} ({vpn.Description})");
-                    sb.AppendLine($"ℹ VPN adapter detected: {vpn.Name} ({vpn.Description})");
-                    if (!string.IsNullOrEmpty(vpnIpList))
-                        sb.AppendLine($"    Adapter IPs: {vpnIpList}");
-                }
-            }
-            else
-            {
-                sb.AppendLine("ℹ No named VPN adapter detected — analysing the routing table anyway in case a tunnel uses an unrecognised adapter");
-            }
-
-            // Routing table is the authoritative source for what's routed via VPN.
-            // Run this ALWAYS (not only when a named VPN adapter was found): a SWG /
-            // VPN whose adapter name isn't in our keyword list still injects routes,
-            // and the sweep flags any W365 range that egresses on a non-primary
-            // interface as "diverted" even when we couldn't name the adapter.
-            var caughtRanges = new List<string>();
-            var divertedRanges = new List<string>();
-            var offendingIfIps = new HashSet<string>();
-            {
-                var (caught, diverted) = ProbeAvdServiceRanges(vpnAdapters, sb, offendingIfIps);
-                caughtRanges = caught;
-                divertedRanges = diverted;
-                foreach (var range in caught)
-                    issues.Add($"W365/AVD range {range} routes through VPN tunnel");
-                foreach (var d in diverted)
-                    issues.Add($"W365/AVD range {d} diverts via an unrecognised non-primary interface");
-
-                // Probe the actual discovered RDP gateway for VPN routing (only
-                // meaningful when we have a named adapter to compare against).
-                if (vpnAdapters.Count > 0)
-                {
-                    try
-                    {
-                        var gwIps = Dns.GetHostAddresses(probeHost);
-                        var gwIp = gwIps.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
-                        if (gwIp != null)
-                        {
-                            var (routedViaVpn, localIp, _) = CheckIfRoutedViaVpn(gwIp, vpnAdapters);
-                            if (routedViaVpn)
-                            {
-                                sb.AppendLine($"\n  ⚠ RDP gateway {gwIp} ({probeHost}) routes via VPN interface {localIp}");
-                                issues.Add($"RDP gateway {probeHost} routes through VPN");
-                                if (!string.IsNullOrEmpty(localIp)) offendingIfIps.Add(localIp);
-                            }
-                            else
-                            {
-                                sb.AppendLine($"\n  ✓ RDP gateway {gwIp} ({probeHost}) routes direct via {localIp}");
-                                rdpGwDirect = true;
-                            }
-                        }
-                    }
-                    catch { /* DNS or probe failed — non-critical since routing table already checked */ }
-                }
-
-                // Summary: if VPN detected but all W365 ranges and RDP gateway route direct
-                if (vpnAdapters.Count > 0 && caught.Count == 0 && diverted.Count == 0 && rdpGwDirect && !dnsHijackDetected)
-                    sb.AppendLine("\n  ✓ VPN is active but RDP traffic correctly bypasses it (split-tunnel)");
-            }
-
-            // SWG / security processes — tracked as detections; only routing/proxy evidence promotes to issues
-            var swgProcesses = new[] { "ZscalerService", "netskope", "iboss", "forcepoint", "mcafee", "symantec", "crowdstrike", "GlobalSecureAccessClient" };
-            foreach (var name in swgProcesses)
-            {
-                var procs = Process.GetProcessesByName(name);
-                if (procs.Length > 0)
-                {
-                    detected.Add($"SWG: {name}");
-                    sb.AppendLine($"ℹ SWG/Security process running: {name} (PID: {procs[0].Id})");
-                }
-            }
-
-            // ── Per-solution summary ──
-            // When more than one VPN/SWG solution is active at once (e.g. Microsoft
-            // GSA + Azure VPN), enumerate each one explicitly and state whether it
-            // intercepts W365/RDP traffic, so the user can see at a glance which
-            // solution (if any) is the problem rather than a single merged verdict.
-            var swgEntries = detected.Where(d => d.StartsWith("SWG:", StringComparison.OrdinalIgnoreCase)).ToList();
-            int solutionCount = vpnAdapters.Count + swgEntries.Count;
-            if (solutionCount > 1)
-            {
-                sb.AppendLine();
-                sb.AppendLine($"══ Detected security solutions ({solutionCount}) ══");
-                int n = 0;
-                foreach (var vpn in vpnAdapters)
-                {
-                    n++;
-                    var vpnIps = vpn.GetIPProperties().UnicastAddresses
-                        .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
-                        .Select(a => a.Address.ToString())
-                        .ToHashSet();
-                    // Attribute capture to THIS adapter: a W365 range was off the
-                    // direct path AND egressed on one of this adapter's IPs.
-                    bool thisVpnIntercepts = vpnIps.Overlaps(offendingIfIps);
-                    sb.AppendLine($"  {n}. VPN tunnel: {vpn.Name} ({vpn.Description})");
-                    if (thisVpnIntercepts)
-                    {
-                        sb.AppendLine("       ⚠ ISSUE: this tunnel carries W365/RDP traffic — add the W365/AVD ranges to its bypass/exclude list.");
-                        if (caughtRanges.Count > 0)
-                            sb.AppendLine($"         W365 ranges via tunnel: {string.Join(", ", caughtRanges)}");
-                        if (divertedRanges.Count > 0)
-                            sb.AppendLine($"         Diverted ranges: {string.Join(", ", divertedRanges)}");
-                    }
-                    else if ((caughtRanges.Count > 0 || divertedRanges.Count > 0) && offendingIfIps.Count > 0)
-                    {
-                        sb.AppendLine("       ✓ No issue — W365/RDP traffic is captured, but by a DIFFERENT tunnel, not this one (this adapter's IPs are not the egress).");
-                    }
-                    else
-                    {
-                        sb.AppendLine("       ✓ No issue — RDP gateway & W365 ranges bypass this tunnel (split-tunnel).");
-                    }
-                }
-                foreach (var s in swgEntries)
-                {
-                    n++;
-                    var label = s.Substring(s.IndexOf(':') + 1).Trim();
-                    bool isGsa = label.Contains("GlobalSecureAccess", StringComparison.OrdinalIgnoreCase);
-                    sb.AppendLine($"  {n}. SWG/security agent: {label}");
-                    if (dnsHijackDetected && isGsa)
-                        sb.AppendLine("       ⚠ ISSUE: GSA is acquiring W365 traffic — the RDP gateway / TURN FQDN resolves to a synthetic IP (DNS hijack). Exclude the W365/AVD FQDNs from the GSA forwarding profile.");
-                    else if (isGsa)
-                        sb.AppendLine("       ✓ No issue — GSA acquires traffic by DNS interception, and the DNS-integrity check above confirms the RDP gateway & TURN FQDNs resolve to genuine Microsoft IPs (not GSA synthetic addresses). GSA is NOT capturing W365 traffic.");
-                    else if (dnsHijackDetected)
-                        sb.AppendLine("       ⚠ ISSUE: a DNS hijack was detected — W365 FQDNs are being resolved to a synthetic IP by this agent.");
-                    else
-                        sb.AppendLine("       ✓ No issue — DNS-integrity check passed and no proxy/captured route detected; this agent is not intercepting W365 traffic.");
-                }
-            }
-
-            if (issues.Count == 0 && detected.Count == 0)
-            {
-                result.ResultValue = "No proxy, VPN, or SWG detected";
-                result.Status = "Passed";
-            }
-            else if (issues.Count == 0 && detected.Count > 0)
-            {
-                // Distinguish three cases:
-                //   1. VPN adapter present AND we positively confirmed RDP gateway
-                //      routes direct (rdpGwDirect && caught.Count == 0) — real
-                //      split-tunnel evidence; the existing "VPN is active but RDP
-                //      traffic correctly bypasses it (split-tunnel)" line above
-                //      already wrote that to the body.
-                //   2. SWG agent process present, no VPN adapter — we have NOT
-                //      probed any traffic-capturing tunnel; the agent may simply
-                //      be running without a forwarding profile attached. Saying
-                //      "split-tunnel" overstates the evidence.
-                //   3. Mix — describe accurately.
-                var vpnAdapterNames = detected
-                    .Where(d => d.StartsWith("VPN:", StringComparison.OrdinalIgnoreCase))
-                    .Select(d => {
-                        var rest = d.Substring(d.IndexOf(':') + 1).Trim();
-                        var pIdx = rest.IndexOf('(');
-                        return pIdx > 0 ? rest.Substring(0, pIdx).Trim() : rest;
-                    }).ToList();
-                var swgProcNames = detected
-                    .Where(d => d.StartsWith("SWG:", StringComparison.OrdinalIgnoreCase))
-                    .Select(d => d.Substring(d.IndexOf(':') + 1).Trim())
-                    .ToList();
-
-                if (vpnAdapterNames.Count > 0 && rdpGwDirect)
-                {
-                    var summary = string.Join(", ", vpnAdapterNames);
-                    if (swgProcNames.Count > 0) summary += " + SWG: " + string.Join(", ", swgProcNames);
-                    result.ResultValue = $"VPN active ({summary}) — RDP correctly bypassed (split-tunnel verified)";
-                }
-                else if (vpnAdapterNames.Count > 0)
-                {
-                    // VPN adapter exists but we couldn't positively confirm bypass for the
-                    // RDP gateway IP via the routing-table check above.
-                    var summary = string.Join(", ", vpnAdapterNames);
-                    result.ResultValue = $"VPN active ({summary}) — bypass for RDP gateway not confirmed";
-                }
-                else
-                {
-                    // SWG-only: process is present but no VPN/tunnel adapter and no
-                    // captured route. State the fact, do not claim split-tunnel.
-                    var summary = string.Join(", ", swgProcNames);
-                    result.ResultValue = $"SWG agent present ({summary}) — no traffic-capturing tunnel detected";
-                }
-                result.Status = "Passed";
-            }
-            else
-            {
-                // Build a human-readable interceptor summary from the actual issues
-                var interceptorNames = new List<string>();
-                foreach (var issue in issues)
-                {
-                    if (issue.StartsWith("System proxy:", StringComparison.OrdinalIgnoreCase))
-                        interceptorNames.Add("System proxy");
-                    else if (issue.Contains("WinHTTP", StringComparison.OrdinalIgnoreCase))
-                        interceptorNames.Add("WinHTTP proxy");
-                    else if (issue.Contains("routes through VPN", StringComparison.OrdinalIgnoreCase))
-                    {
-                        // Find which VPN adapter is doing the routing
-                        var vpnName = detected.FirstOrDefault(d => d.StartsWith("VPN:"));
-                        interceptorNames.Add(vpnName != null
-                            ? vpnName.Substring(4).Trim().Split('(')[0].Trim()
-                            : "VPN tunnel");
-                    }
-                    else if (issue.Contains("HTTP_PROXY", StringComparison.OrdinalIgnoreCase) ||
-                             issue.Contains("HTTPS_PROXY", StringComparison.OrdinalIgnoreCase) ||
-                             issue.Contains("ALL_PROXY", StringComparison.OrdinalIgnoreCase))
-                        interceptorNames.Add("Proxy env vars");
-                    else if (issue.Contains("diverts via an unrecognised non-primary interface", StringComparison.OrdinalIgnoreCase))
-                        interceptorNames.Add("Diverted route (unrecognised interface)");
-                    else if (issue.StartsWith("DNS hijack:", StringComparison.OrdinalIgnoreCase))
-                        interceptorNames.Add("SWG DNS hijack");
-                }
-                var uniqueInterceptors = interceptorNames.Distinct().ToList();
-                var interceptorLabel = uniqueInterceptors.Count > 0
-                    ? string.Join(", ", uniqueInterceptors)
-                    : $"{issues.Count} item(s)";
-
-                result.ResultValue = $"Intercepting RDP traffic ({interceptorLabel})";
-                result.Status = "Warning";
-                result.RemediationUrl = "https://learn.microsoft.com/windows-365/enterprise/requirements-network#proxy-configuration";
-                if (detected.Count > 0)
-                    sb.AppendLine($"\n  ℹ Also present but not intercepting RDP: {string.Join("; ", detected)}");
-            }
-
-            result.DetailedInfo = sb.ToString().Trim();
-        }
-        catch (Exception ex) { result.Status = "Error"; result.ResultValue = ex.Message; }
-        return result;
-    }
-
     // ═══════════════════════════════════════════
     //  UDP BASED RDP CONNECTIVITY TESTS
     // ═══════════════════════════════════════════
@@ -6249,6 +5416,8 @@ class Program
                             sw.Stop();
                             rttMs = sw.ElapsedMilliseconds;
                             responseBytes = response.Value.Buffer.Length;
+                            var mapped = ParseStunMappedAddress(response.Value.Buffer);
+                            result.TurnProbe = new(ip, mapped != null && IPEndPoint.TryParse(mapped, out var observed) ? observed.Address : null);
                             thisReachable = true;
                         }
                         // else: timeout — retry
@@ -6936,74 +6105,11 @@ class Program
                 sb.AppendLine($"    Server 2 ({stunIp2}):  {mapped2}");
                 sb.AppendLine();
 
-                // Differentiate true Symmetric NAT (one egress path, different mapping per
-                // destination) from split-egress paths caused by a SWG/ZTNA agent (e.g.
-                // Microsoft Global Secure Access). W365 ranges (51.5.0.0/16, 40.64.144.0/20)
-                // are typically excluded from SWG forwarding profiles, while the fallback
-                // Server 2 (stun.azure.com, broader Azure) is NOT excluded — so the two
-                // reflexive IPs come from two different network paths, not from NAT remapping.
-                // Heuristic: SWG agent process running AND one reflexive IP is in a Microsoft
-                // cloud-egress range while the other is not → reclassify as split-egress.
-                bool ipsDiffer = ip1 != ip2;
-                string? swgAgent = null;
-                if (ipsDiffer)
+                if (ip1 != ip2)
                 {
-                    var swgProcessNames = new[] { "GlobalSecureAccessClient", "ZscalerService", "netskope", "iboss", "forcepoint" };
-                    foreach (var n in swgProcessNames)
-                    {
-                        try { if (Process.GetProcessesByName(n).Length > 0) { swgAgent = n; break; } } catch { }
-                    }
-                }
-
-                // "Microsoft/Azure cloud-egress" /8 prefixes — reflexive IPs from SWG egress
-                // most commonly land here. Conservative list; 104.x deliberately excluded
-                // because it's shared with consumer ISPs (e.g. Charter / Spectrum).
-                static bool IsCloudEgressIp(string ip) =>
-                    ip.StartsWith("13.") || ip.StartsWith("20.") || ip.StartsWith("40.") ||
-                    ip.StartsWith("52.") || ip.StartsWith("51.") || ip.StartsWith("4.") ||
-                    ip.StartsWith("23.");
-
-                bool oneIpIsCloud = ipsDiffer && (IsCloudEgressIp(ip1) ^ IsCloudEgressIp(ip2));
-                bool splitEgressLikely = swgAgent != null && ipsDiffer && oneIpIsCloud;
-
-                if (splitEgressLikely)
-                {
-                    sb.AppendLine($"Detected: SWG/ZTNA agent running ({swgAgent}).");
-                    sb.AppendLine("One reflexive IP is in a Microsoft cloud-egress range, the other is not.");
-                    sb.AppendLine();
-                    sb.AppendLine("Most likely cause: SPLIT EGRESS PATHS (not Symmetric NAT).");
-                    sb.AppendLine("  The W365 TURN range (51.5.0.0/16) is typically excluded from the SWG");
-                    sb.AppendLine("  forwarding profile, so STUN to TURN egresses via your ISP directly.");
-                    sb.AppendLine("  General Azure traffic (stun.azure.com fallback) IS forwarded via the");
-                    sb.AppendLine("  SWG tunnel, so it egresses from a Microsoft cloud IP.");
-                    sb.AppendLine("  → Different reflexive IPs reflect two NETWORK PATHS, not NAT remapping.");
-                    sb.AppendLine();
-                    sb.AppendLine("This means RDP Shortpath behaviour is NOT determined by this test:");
-                    sb.AppendLine("  • Actual NAT type on the W365 path is undetermined here.");
-                    sb.AppendLine("  • TURN relay reachability (L-UDP-03) is the real indicator.");
-                    sb.AppendLine("  • Direct STUN hole-punching may still work depending on the real NAT.");
-                    result.Status = "Passed";
-                    result.ResultValue = $"SWG split-tunneling correct — W365 UDP path healthy (TURN confirmed by L-UDP-03)";
-                    result.RemediationText = "No action required. SWG split-tunneling for W365 is correctly configured. TURN relay reachability (L-UDP-03) confirms the UDP path is healthy.";
-                }
-                else if (ipsDiffer)
-                {
-                    sb.AppendLine("NAT Type: Symmetric NAT (different external IP per destination)");
-                    sb.AppendLine("  The NAT assigns a completely different public IP per destination.");
-                    sb.AppendLine("  This typically indicates multi-WAN, load-balanced egress, or enterprise security.");
-                    sb.AppendLine("  ✓ This is STANDARD and EXPECTED in corporate environments.");
-                    sb.AppendLine();
-                    sb.AppendLine("RDP Shortpath will use TURN relay for reliable UDP connectivity.");
-                    sb.AppendLine("TURN relay provides excellent performance in enterprise environments.");
-                    sb.AppendLine();
-                    sb.AppendLine("NAT type reference:");
-                    sb.AppendLine("  Full Cone          — Any host can send to the mapped port             ✓ Shortpath");
-                    sb.AppendLine("  Restricted Cone     — Only hosts the client contacted can reply       ✓ Shortpath");
-                    sb.AppendLine("  Port-Restricted Cone — Only the exact host:port can reply             ✓ Shortpath");
-                    sb.AppendLine("  Symmetric           — Different mapping per destination               ✗ STUN fails ← YOU ARE HERE");
-                    result.Status = "Passed";
-                    result.ResultValue = $"Symmetric NAT (enterprise standard) — UDP Shortpath via TURN relay";
-                    result.RemediationUrl = "https://learn.microsoft.com/windows-365/enterprise/understanding-remote-desktop-protocol-traffic#known-challenges-with-direct-rdp-shortpath-using-stun";
+                    sb.AppendLine("Different public addresses can reflect NAT pools, multi-WAN or forwarding policy. Neither NAT type nor RDP bypass is established.");
+                    result.Status = "Info";
+                    result.ResultValue = "Different STUN source IPs; NAT type uncertain";
                 }
                 else
                 {
@@ -7119,116 +6225,6 @@ class Program
             result.ResultValue = $"Could not test TURN TLS: {ex.Message}";
             result.DetailedInfo = "TURN relay TCP 443 may not be available. This is normal if only UDP 3478 is used.";
         }
-        return result;
-    }
-
-    static async Task<TestResult> RunTurnProxyVpn()
-    {
-        var result = new TestResult { Id = "L-UDP-07", Name = "TURN Proxy/VPN Detection", Category = "udp" };
-        try
-        {
-            var sb = new StringBuilder();
-            var issues = new List<string>();      // Confirmed to intercept UDP/TURN traffic
-            var detected = new List<string>();    // Present on system but UDP/TURN bypasses them
-
-            // Check for VPN adapters — then verify if TURN traffic actually routes through them
-            var vpnAdapters = FindVpnAdapters();
-
-            if (vpnAdapters.Count > 0)
-            {
-                // List VPN adapters found — tracked as detections, promoted to issues only if routing confirms interception
-                foreach (var vpn in vpnAdapters)
-                {
-                    var vpnIpList = GetAdapterIps(vpn);
-                    detected.Add($"VPN: {vpn.Name} ({vpn.Description})");
-                    sb.AppendLine($"\u2139 VPN adapter detected: {vpn.Name} ({vpn.Description})");
-                    if (!string.IsNullOrEmpty(vpnIpList))
-                        sb.AppendLine($"    Adapter IPs: {vpnIpList}");
-                }
-
-                // Routing table is the authoritative source for what's routed via VPN
-                var (caught, diverted) = ProbeAvdServiceRanges(vpnAdapters, sb);
-                foreach (var range in caught)
-                    issues.Add($"W365/AVD range {range} routes through VPN tunnel");
-                foreach (var range in diverted)
-                    issues.Add($"W365/AVD range {range} diverts via an unrecognised non-primary interface");
-
-                // Also show single-IP probe as informational context
-                bool turnDirect = false;
-                try
-                {
-                    var turnIps = Dns.GetHostAddresses("world.relay.avd.microsoft.com");
-                    var turnIp = turnIps.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
-                    if (turnIp != null)
-                    {
-                        var (routedViaVpn, localIp, _) = CheckIfRoutedViaVpn(turnIp, vpnAdapters);
-                        if (routedViaVpn)
-                            sb.AppendLine($"\n  \u26A0 Note: TURN relay {turnIp} (world.relay.avd.microsoft.com) routes via VPN interface {localIp}");
-                        else
-                        {
-                            sb.AppendLine($"\n  \u2714 TURN relay {turnIp} (world.relay.avd.microsoft.com) routes direct via {localIp}");
-                            turnDirect = true;
-                        }
-                    }
-                }
-                catch { /* DNS or probe failed — non-critical since routing table already checked */ }
-
-                // Summary: if VPN detected but all W365 ranges and TURN relay route direct
-                if (caught.Count == 0 && diverted.Count == 0 && turnDirect)
-                    sb.AppendLine("\n  \u2714 VPN is active but UDP/TURN traffic correctly bypasses it (split-tunnel)");
-            }
-
-            // Check if UDP 3478 outbound is likely blocked by checking Windows Firewall registry
-            try
-            {
-                // Read firewall rules from registry — avoids spawning powershell.exe
-                var allRules = ReadFirewallRulesFromRegistry();
-                bool found3478Block = allRules.Any(r =>
-                    r.Direction.Equals("Out", StringComparison.OrdinalIgnoreCase) &&
-                    r.Action.Equals("Block", StringComparison.OrdinalIgnoreCase) &&
-                    !FirewallRuleAnalysis.IsLoopbackOnly(r) &&
-                    (r.Protocol == 17 || r.Protocol == 256) && // UDP or Any
-                    FirewallRuleAnalysis.PortMatches(r.RemotePort, 3478));
-
-                if (found3478Block)
-                {
-                    issues.Add("Firewall rule blocks UDP 3478");
-                    sb.AppendLine("\u26A0 Windows Firewall rule found that may block UDP 3478");
-                }
-                else
-                {
-                    sb.AppendLine("\u2714 No Windows Firewall rules blocking UDP 3478 detected");
-                }
-            }
-            catch { sb.AppendLine("Could not check Windows Firewall rules"); }
-
-            if (issues.Count == 0 && detected.Count == 0)
-            {
-                result.ResultValue = "No UDP-blocking proxy/VPN detected";
-                result.Status = "Passed";
-            }
-            else if (issues.Count == 0 && detected.Count > 0)
-            {
-                // Include adapter names in the result value
-                var names = detected.Select(d => d.Contains(':') ? d.Substring(d.IndexOf(':') + 1).Trim() : d).ToList();
-                var shortNames = names.Select(n => {
-                    var pIdx = n.IndexOf('(');
-                    return pIdx > 0 ? n.Substring(0, pIdx).Trim() : n;
-                }).ToList();
-                result.ResultValue = $"VPN detected ({string.Join(", ", shortNames)}) — UDP/TURN correctly bypassed (split-tunnel)";
-                result.Status = "Passed";
-            }
-            else
-            {
-                result.ResultValue = $"{issues.Count} potential UDP blocker(s) detected";
-                result.Status = "Warning";
-                result.RemediationUrl = "https://learn.microsoft.com/azure/virtual-desktop/rdp-shortpath?tabs=managed-networks";
-                if (detected.Count > 0)
-                    sb.AppendLine($"\n  \u2139 Also present but not intercepting UDP: {string.Join("; ", detected)}");
-            }
-            result.DetailedInfo = sb.ToString().Trim();
-        }
-        catch (Exception ex) { result.Status = "Error"; result.ResultValue = ex.Message; }
         return result;
     }
 
@@ -7508,7 +6504,7 @@ class Program
     }
 
     // ── Test 17b: RDP Transport Protocol ──
-    static async Task<TestResult> RunTransportProtocol()
+    static Task<TestResult> RunTransportProtocol()
     {
         var result = new TestResult { Id = "17b", Name = "RDP Transport Protocol", Category = "cloud" };
         try
@@ -7650,66 +6646,10 @@ class Program
             }
             catch { sb.AppendLine("RDP Client log: not available"); }
 
-            // 3. Check for active network connections indicating Shortpath type
-            // - TURN relay: UDP to 51.5.x.x:3478 or TCP to port 3478
-            // - Managed (legacy): UDP to private IP on port 3390
-            // - Managed (ICE/STUN): UDP to private IP on ephemeral port
-            try
-            {
-                // Check for UDP listeners using .NET API (avoids spawning netstat.exe)
-                var udpListeners = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties()
-                    .GetActiveUdpListeners();
-                
-                if (udpListeners.Any(ep => ep.Port == 3390))
-                {
-                    sb.AppendLine($"\n  UDP listener on port 3390 detected — RDP Shortpath for managed networks (optional; only used on managed/private networks, most W365 deployments do not require it)");
-                }
-                
-                // Check established TCP connections for TURN relay or gateway
-                var tcpConns = System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties()
-                    .GetActiveTcpConnections()
-                    .Where(c => c.State == TcpState.Established)
-                    .ToList();
-
-                // TURN relay connections (port 3478)
-                var turnConns = tcpConns.Where(c => c.RemoteEndPoint.Port == 3478).ToList();
-                if (turnConns.Count > 0)
-                {
-                    sb.AppendLine($"\nActive TURN connections (port 3478): {turnConns.Count}");
-                    foreach (var tc in turnConns.Take(3))
-                        sb.AppendLine($"  → {tc.RemoteEndPoint}");
-                    udpConnected = true;
-                    if (string.IsNullOrEmpty(shortpathType))
-                    {
-                        shortpathType = "Public (TURN relay)";
-                        protocol = "UDP Shortpath — Public (TURN relay)";
-                    }
-                }
-
-                // Connections to port 3390 = managed Shortpath (legacy listener)
-                var managedLegacyConns = tcpConns.Where(c => c.RemoteEndPoint.Port == 3390).ToList();
-                if (managedLegacyConns.Count > 0)
-                {
-                    sb.AppendLine($"\nActive connections to port 3390 (RDP Shortpath for managed networks — optional): {managedLegacyConns.Count}");
-                    sb.AppendLine($"  Note: port 3390 is RDP Shortpath for managed/private networks only. It is NOT essential — most W365 deployments use public Shortpath (UDP 3478) or TCP fallback.");
-                    foreach (var mc in managedLegacyConns.Take(3))
-                        sb.AppendLine($"  → {mc.RemoteEndPoint}");
-                    shortpathConnected = true;
-                    shortpathType = "Managed (RDP Shortpath for managed networks, direct UDP 3390 — optional)";
-                    protocol = "UDP Shortpath — Managed (RDP Shortpath for managed networks, direct UDP 3390 — optional)";
-                }
-
-                // Connections to RDP gateway on 443 with private remote IPs could indicate managed network
-                var privateRdpConns = tcpConns.Where(c =>
-                    c.RemoteEndPoint.Port == 443 && IsPrivateIp(c.RemoteEndPoint.Address.ToString())).ToList();
-                if (privateRdpConns.Count > 0 && !shortpathConnected)
-                {
-                    sb.AppendLine($"\nTCP 443 to private IPs: {privateRdpConns.Count} (internal gateway/proxy)");
-                    foreach (var pc in privateRdpConns.Take(3))
-                        sb.AppendLine($"  → {pc.RemoteEndPoint}");
-                }
-            }
-            catch { /* netstat/connection checks may require elevation */ }
+            // Local UDP listeners and TCP connections cannot establish the remote UDP peer.
+            if (_gatewayPath?.PathEvidence is { } snapshot)
+                foreach (var socket in snapshot.Live)
+                    sb.AppendLine($"Observed gateway TCP: {socket.Process} PID {socket.Pid}, {socket.Local} -> {socket.Remote} ({socket.Adapter})");
 
             // 4. Check RemoteFX UDP bandwidth if inside remote session
             if (IsRemoteSession())
@@ -7776,31 +6716,7 @@ class Program
             }
             else
             {
-                // 5. Fallback: check gateway IP range (informational only)
-                // NOTE: The AFD gateway range (40.64.144.0/20) is used for signaling/connection broker.
-                // Even when RDP Shortpath is active, signaling still routes through AFD.
-                // So this range does NOT mean Shortpath is disabled.
-                var rangeResult = await DetectTransportFromGatewayRange(sb);
-                if (rangeResult != null)
-                {
-                    if (rangeResult.Value.isUdp)
-                    {
-                        result.Status = "Passed";
-                        result.ResultValue = "UDP (RDP Shortpath via TURN) ⚡";
-                    }
-                    else
-                    {
-                        // AFD gateway range is just signaling — don't warn about Shortpath
-                        result.Status = "Passed";
-                        result.ResultValue = "Connected via gateway";
-                        sb.AppendLine();
-                        sb.AppendLine("ℹ Gateway resolves to AFD signaling range (40.64.144.0/20).");
-                        sb.AppendLine("  This is the signaling/connection broker path.");
-                        sb.AppendLine("  Data transport may still use UDP (RDP Shortpath) once session is established.");
-                        sb.AppendLine("  Run this test while connected to your Cloud PC for definitive transport detection.");
-                    }
-                }
-                else if (!hasConnection)
+                if (!hasConnection)
                 {
                     result.Status = "Skipped";
                     result.ResultValue = "No recent connection detected";
@@ -7819,52 +6735,7 @@ class Program
             result.DetailedInfo = sb.ToString().Trim();
         }
         catch (Exception ex) { result.Status = "Error"; result.ResultValue = ex.Message; }
-        return result;
-    }
-
-    /// <summary>
-    /// Determines transport protocol by resolving gateway hostnames and checking which W365 IP range they fall in.
-    /// 40.64.144.0/20 = TCP (Reverse Connect via Azure Front Door gateway)
-    /// 51.5.0.0/16    = UDP (RDP Shortpath via TURN relay infrastructure)
-    /// </summary>
-    static async Task<(bool isUdp, string ip, string hostname)?> DetectTransportFromGatewayRange(StringBuilder sb)
-    {
-        var gateways = new[] { "afdfp-rdgateway-r1.wvd.microsoft.com", "rdweb.wvd.microsoft.com", "client.wvd.microsoft.com" };
-        sb.AppendLine("Gateway IP Range Analysis:");
-
-        foreach (var gw in gateways)
-        {
-            try
-            {
-                var ips = await Dns.GetHostAddressesAsync(gw);
-                var ip = ips.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
-                if (ip == null) continue;
-
-                var b = ip.GetAddressBytes();
-                uint addr = (uint)(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]);
-
-                // 40.64.144.0/20 → TCP (AFD Gateway / Reverse Connect)
-                uint net1 = (uint)(40 << 24 | 64 << 16 | 144 << 8);
-                if ((addr & 0xFFFFF000) == net1)
-                {
-                    sb.AppendLine($"  {gw} → {ip} (40.64.144.0/20 = TCP Reverse Connect)");
-                    return (isUdp: false, ip: ip.ToString(), hostname: gw);
-                }
-
-                // 51.5.0.0/16 → UDP (TURN Relay / RDP Shortpath)
-                uint net2 = (uint)(51 << 24 | 5 << 16);
-                if ((addr & 0xFFFF0000) == net2)
-                {
-                    sb.AppendLine($"  {gw} → {ip} (51.5.0.0/16 = UDP via TURN)");
-                    return (isUdp: true, ip: ip.ToString(), hostname: gw);
-                }
-
-                sb.AppendLine($"  {gw} → {ip} (outside W365 ranges)");
-            }
-            catch { sb.AppendLine($"  {gw} → DNS resolution failed"); }
-        }
-
-        return null;
+        return Task.FromResult(result);
     }
 
     // ── Test 17c: UDP Shortpath Readiness ──
@@ -8570,65 +7441,10 @@ class Program
         {
             var sb = new StringBuilder();
 
-            // Detect VPN adapters
-            var vpnAdapters = NetworkInterface.GetAllNetworkInterfaces()
-                .Where(n => n.OperationalStatus == OperationalStatus.Up &&
-                    (n.NetworkInterfaceType == NetworkInterfaceType.Ppp ||
-                     n.Description.Contains("VPN", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("Cisco", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("Juniper", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("Fortinet", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("Palo Alto", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("GlobalProtect", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("WireGuard", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("OpenVPN", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("Zscaler", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("Netskope", StringComparison.OrdinalIgnoreCase) ||
-                     n.Name.Contains("VPN", StringComparison.OrdinalIgnoreCase)))
-                .ToList();
-
-            if (vpnAdapters.Count == 0)
+            result.Status = _gatewayPath?.Status ?? "Info";
+            result.ResultValue = _gatewayPath?.ResultValue ?? "Gateway path not tested";
+            if (_gatewayPath?.PathEvidence is { Route: "VPN" })
             {
-                sb.AppendLine("No VPN adapters detected.");
-                sb.AppendLine();
-                sb.AppendLine("✓ Direct network connection — no VPN overhead on RDP traffic.");
-                result.Status = "Passed";
-                result.ResultValue = "No VPN — direct connection";
-                result.DetailedInfo = sb.ToString().Trim();
-                return result;
-            }
-
-            sb.AppendLine($"VPN adapter(s) detected ({vpnAdapters.Count}):");
-            foreach (var vpn in vpnAdapters)
-            {
-                var vpnIps = vpn.GetIPProperties().UnicastAddresses
-                    .Select(a => a.Address.ToString()).ToList();
-                sb.AppendLine($"  {vpn.Name} ({vpn.Description}) — IPs: {string.Join(", ", vpnIps)}");
-            }
-            sb.AppendLine();
-
-            // Check if W365 traffic routes via VPN
-            var vpnIfIps = new HashSet<string>();
-            foreach (var vpn in vpnAdapters)
-                foreach (var addr in vpn.GetIPProperties().UnicastAddresses)
-                    if (addr.Address.AddressFamily == AddressFamily.InterNetwork)
-                        vpnIfIps.Add(addr.Address.ToString());
-
-            var (vpnRanges, divertedRanges) = ProbeAvdServiceRanges(vpnAdapters, sb);
-
-            if (vpnRanges.Count > 0 || divertedRanges.Count > 0)
-            {
-                var notBypassed = vpnRanges.Concat(divertedRanges).ToList();
-                sb.AppendLine();
-                sb.AppendLine($"⚠ W365/AVD traffic is NOT bypassed for: {string.Join(", ", notBypassed)}");
-                sb.AppendLine("  This adds latency and may affect UDP transport (RDP Shortpath).");
-                sb.AppendLine();
-                sb.AppendLine("Recommended: Configure split-tunnel VPN to exclude these ranges:");
-                sb.AppendLine("  40.64.144.0/20 (W365 Gateway)");
-                sb.AppendLine("  51.5.0.0/16   (W365 Gateway)");
-                sb.AppendLine("  world.relay.avd.microsoft.com:3478/UDP (TURN relay)");
-
-                // Measure latency via VPN to quantify impact
                 var gw = await GetValidatedGateway();
                 if (gw != null)
                 {
@@ -8652,25 +7468,14 @@ class Program
                     if (rtts.Count > 0)
                     {
                         sb.AppendLine();
-                        sb.AppendLine($"Gateway latency via VPN ({rtts.Count} samples over ~60s):");
+                        sb.AppendLine($"Gateway latency while VPN route selected ({rtts.Count} samples over ~60s):");
                         sb.AppendLine($"  Min: {rtts.Min():F0}ms | Avg: {rtts.Average():F0}ms | Max: {rtts.Max():F0}ms");
                         sb.AppendLine($"  Values: {string.Join(", ", rtts.Select(r => $"{r:F0}ms"))}");
                     }
                 }
 
-                result.Status = "Warning";
-                result.ResultValue = $"VPN active — {vpnRanges.Count + divertedRanges.Count} range(s) not bypassed";
-                result.RemediationText = "W365 Gateway traffic is routed through VPN. Consider split-tunnel VPN to exclude AVD/W365 ranges for better performance.";
             }
-            else
-            {
-                sb.AppendLine();
-                sb.AppendLine("✓ VPN detected but W365/AVD ranges appear to be split-tunneled (direct routing).");
-                result.Status = "Passed";
-                result.ResultValue = "VPN active — split-tunneled (good)";
-            }
-
-            result.DetailedInfo = sb.ToString().Trim();
+            result.DetailedInfo = $"{_gatewayPath?.DetailedInfo}\n{sb}".Trim();
         }
         catch (Exception ex) { result.Status = "Error"; result.ResultValue = ex.Message; }
         return result;
@@ -8787,177 +7592,6 @@ class Program
         }
         catch (Exception ex) { result.Status = "Error"; result.ResultValue = ex.Message; }
         return result;
-    }
-
-    // ── Test 26: RDP Traffic Routing (VPN/SWG Bypass) ──
-    // Per https://learn.microsoft.com/windows-365/enterprise/optimization-of-rdp
-    // RDP traffic must bypass VPN and SWG tunnels. Key endpoints:
-    //   40.64.144.0/20 TCP/443  — TCP-based RDP (Reverse Connect)
-    //   51.5.0.0/16    UDP/3478 — UDP-based RDP (TURN relay / Shortpath)
-    static Task<TestResult> RunCloudTrafficRouting()
-    {
-        var result = new TestResult { Id = "26", Name = "RDP Traffic Routing", Category = "cloud" };
-        try
-        {
-            var sb = new StringBuilder();
-            sb.AppendLine("Validates that RDP traffic bypasses VPN, proxy, and SWG tunnels.");
-            sb.AppendLine("Per Microsoft: \"Forced tunnel exceptions for RDP traffic are essential.\"");
-            sb.AppendLine();
-            sb.AppendLine("Required RDP endpoints (bypass these from VPN/SWG):");
-            sb.AppendLine("  Row 1: 40.64.144.0/20  TCP/443  — TCP RDP (Reverse Connect via AFD)");
-            sb.AppendLine("  Row 2: 51.5.0.0/16     UDP/3478 — UDP RDP (TURN relay / Shortpath)");
-            sb.AppendLine();
-
-            var issues = new List<string>();
-
-            // ── 1. Check for VPN adapters and route analysis ──
-            var vpnAdapters = NetworkInterface.GetAllNetworkInterfaces()
-                .Where(n => n.OperationalStatus == OperationalStatus.Up &&
-                    (n.NetworkInterfaceType == NetworkInterfaceType.Ppp ||
-                     n.Description.Contains("VPN", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("Cisco", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("Juniper", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("Fortinet", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("Palo Alto", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("GlobalProtect", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("WireGuard", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("OpenVPN", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("Zscaler", StringComparison.OrdinalIgnoreCase) ||
-                     n.Description.Contains("Netskope", StringComparison.OrdinalIgnoreCase) ||
-                     n.Name.Contains("VPN", StringComparison.OrdinalIgnoreCase)))
-                .ToList();
-
-            if (vpnAdapters.Count > 0)
-            {
-                sb.AppendLine("VPN/SWG adapters detected:");
-                foreach (var vpn in vpnAdapters)
-                    sb.AppendLine($"  {vpn.Name} ({vpn.Description})");
-                sb.AppendLine();
-
-                // Check routing table for both W365 subnets
-                var (caught, diverted) = ProbeAvdServiceRanges(vpnAdapters, sb);
-                if (caught.Count > 0 || diverted.Count > 0)
-                {
-                    foreach (var range in caught)
-                        issues.Add($"RDP range {range} routes through VPN/SWG tunnel");
-                    foreach (var range in diverted)
-                        issues.Add($"RDP range {range} diverts via an unrecognised non-primary interface");
-
-                    sb.AppendLine();
-                    sb.AppendLine("⚠ The following RDP subnet(s) are NOT bypassed:");
-                    foreach (var range in caught)
-                        sb.AppendLine($"  ✗ {range} (via VPN/SWG tunnel)");
-                    foreach (var range in diverted)
-                        sb.AppendLine($"  ✗ {range} (via unrecognised non-primary interface — verify it is not a tunnel)");
-                    sb.AppendLine();
-                    sb.AppendLine("Impact: Increased latency, jitter, reduced throughput, and potential");
-                    sb.AppendLine("disconnects during initial logon when user-based tunnels activate.");
-                    sb.AppendLine();
-                    sb.AppendLine("Solution: Configure bypass/split-tunnel exceptions for:");
-                    sb.AppendLine("  40.64.144.0/20  TCP/443");
-                    sb.AppendLine("  51.5.0.0/16     UDP/3478");
-                }
-                else
-                {
-                    sb.AppendLine("✓ VPN/SWG detected but W365 RDP ranges are split-tunneled (bypassed).");
-                }
-            }
-            else
-            {
-                sb.AppendLine("✓ No VPN/SWG adapters detected — traffic routes directly.");
-            }
-
-            // ── 2. Check system proxy for RDP endpoints ──
-            sb.AppendLine();
-            sb.AppendLine("── Proxy Check ──");
-            try
-            {
-                var proxy = WebRequest.GetSystemWebProxy();
-                var rdpEndpoints = new[]
-                {
-                    new Uri("https://afdfp-rdgateway-r1.wvd.microsoft.com"),
-                    new Uri("https://rdweb.wvd.microsoft.com"),
-                    new Uri("https://client.wvd.microsoft.com"),
-                };
-                foreach (var uri in rdpEndpoints)
-                {
-                    var proxyUri = proxy.GetProxy(uri);
-                    if (proxyUri != null && proxyUri != uri)
-                    {
-                        issues.Add($"Proxy routes {uri.Host} via {proxyUri}");
-                        sb.AppendLine($"  ✗ {uri.Host} → proxy {proxyUri}");
-                    }
-                    else
-                    {
-                        sb.AppendLine($"  ✓ {uri.Host} → direct (no proxy)");
-                    }
-                }
-            }
-            catch { sb.AppendLine("  Could not check proxy settings."); }
-
-            // ── 3. Check for SWG agent processes ──
-            sb.AppendLine();
-            sb.AppendLine("── SWG / Security Agent Check ──");
-            var swgProcesses = new (string name, string label)[]
-            {
-                ("ZscalerService", "Zscaler"),
-                ("ZSATunnel", "Zscaler Tunnel"),
-                ("netskope", "Netskope"),
-                ("npa_service", "Netskope Private Access"),
-                ("iboss", "iboss"),
-                ("forcepoint", "Forcepoint"),
-                ("PanGPS", "Palo Alto GlobalProtect"),
-                ("PanGPA", "Palo Alto GlobalProtect"),
-            };
-            bool anySWG = false;
-            foreach (var (name, label) in swgProcesses)
-            {
-                try
-                {
-                    var procs = Process.GetProcessesByName(name);
-                    if (procs.Length > 0)
-                    {
-                        anySWG = true;
-                        sb.AppendLine($"  ⚠ {label} running (PID {procs[0].Id})");
-                        sb.AppendLine($"    Ensure RDP bypass is configured for 40.64.144.0/20 and 51.5.0.0/16");
-                    }
-                }
-                catch { }
-            }
-            if (!anySWG)
-                sb.AppendLine("  ✓ No SWG agents detected.");
-
-            // ── 4. Check environment proxy vars ──
-            var envVars = new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY" };
-            foreach (var v in envVars)
-            {
-                var val = Environment.GetEnvironmentVariable(v);
-                if (!string.IsNullOrEmpty(val))
-                {
-                    issues.Add($"Environment {v}={val}");
-                    sb.AppendLine($"\n  ⚠ Environment variable {v}={val}");
-                }
-            }
-
-            if (issues.Count == 0)
-            {
-                result.Status = "Passed";
-                result.ResultValue = "RDP traffic routes directly — no VPN/SWG interception";
-            }
-            else
-            {
-                result.Status = "Warning";
-                result.ResultValue = $"{issues.Count} routing issue(s) — RDP traffic may not be optimized";
-                result.RemediationText = "RDP traffic should bypass VPN and SWG tunnels. " +
-                    "Configure split-tunnel exceptions for 40.64.144.0/20 (TCP/443) and 51.5.0.0/16 (UDP/3478). " +
-                    "Microsoft owns and manages both subnets — they are dedicated to W365/AVD.";
-                result.RemediationUrl = "https://learn.microsoft.com/windows-365/enterprise/optimization-of-rdp#2-bypass-vpn-and-secure-web-gateway-tunnels";
-            }
-
-            result.DetailedInfo = sb.ToString().Trim();
-        }
-        catch (Exception ex) { result.Status = "Error"; result.ResultValue = ex.Message; }
-        return Task.FromResult(result);
     }
 
     // ── Test 27: RDP Local Egress Validation ──
@@ -9329,6 +7963,8 @@ class Program
             {
                 int attrType = (data[offset] << 8) | data[offset + 1];
                 int attrLen = (data[offset + 2] << 8) | data[offset + 3];
+                if (offset + 4 + attrLen > data.Length) return null;
+                if (attrType is 0x0020 or 0x0001 && (attrLen != 8 || data[offset + 5] != 1)) return null;
 
                 if (attrType == 0x0020 && attrLen >= 8) // XOR-MAPPED-ADDRESS
                 {
@@ -10621,160 +9257,6 @@ class Program
 
 
     /// <summary>
-    /// C-NET-02: RDP Egress in Azure — checks that Cloud PC traffic to RDP Gateway
-    /// and TURN relay exits from an Azure IP range (not routed outside via VPN/SWG).
-    /// Only checks the RDP path, not general internet egress which may legitimately
-    /// go through on-prem proxies.
-    /// </summary>
-    static async Task<TestResult> RunCpcRdpEgressInAzure()
-    {
-        var result = new TestResult { Id = "C-NET-02", Name = "RDP Egress in Azure", Category = "cloudpc-tcp" };
-        try
-        {
-            var sb = new StringBuilder();
-            var concerns = new List<string>();
-            var knownAzureFirstOctets = new HashSet<byte> { 13, 20, 40, 51, 52, 65, 104, 131, 132, 134, 137, 138, 157, 168, 191, 204 };
-
-            // 1. Check RDP Gateway egress
-            sb.AppendLine("── RDP Gateway Egress ──");
-            string? gwHost = null;
-            try
-            {
-                var (discoveredHost, detail) = await DiscoverRdpGatewayFromAfd();
-                gwHost = discoveredHost ?? "rdweb.wvd.microsoft.com";
-                sb.AppendLine($"Gateway: {gwHost}");
-
-                var gwIps = await Dns.GetHostAddressesAsync(gwHost);
-                var gwIp = gwIps.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
-                if (gwIp != null)
-                {
-                    sb.AppendLine($"Gateway IP: {gwIp}");
-                    bool isW365 = IsInW365Range(gwIp);
-                    var gwRegion = LookupGatewayRegion(gwIp);
-                    bool isKnownAzure = gwIp.GetAddressBytes().Length == 4 && knownAzureFirstOctets.Contains(gwIp.GetAddressBytes()[0]);
-
-                    if (isW365)
-                    {
-                        sb.AppendLine($"✓ Gateway IP is in W365 range{(gwRegion != null ? $" ({gwRegion})" : "")}");
-                    }
-                    else if (isKnownAzure)
-                    {
-                        sb.AppendLine("✓ Gateway IP is in known Azure range");
-                    }
-                    else
-                    {
-                        sb.AppendLine("⚠ Gateway IP is NOT in a known Azure range — traffic may be routed outside Azure");
-                        concerns.Add("Gateway");
-                    }
-
-                    // Check which local interface would route to this IP
-                    var vpnAdapters = FindVpnAdapters();
-
-                    if (vpnAdapters.Count > 0)
-                    {
-                        var (routedViaVpn, localIp, adapterName) = CheckIfRoutedViaVpn(gwIp, vpnAdapters);
-                        sb.AppendLine($"Local route: {localIp}");
-                        if (routedViaVpn)
-                        {
-                            sb.AppendLine($"⚠ Traffic to Gateway routes via VPN adapter: {adapterName}");
-                            concerns.Add("VPN-routed Gateway");
-                        }
-                        else
-                        {
-                            sb.AppendLine("✓ Traffic to Gateway does not route via VPN adapter");
-                        }
-                    }
-                }
-            }
-            catch (Exception ex) { sb.AppendLine($"Gateway check failed: {ex.Message}"); }
-
-            sb.AppendLine();
-
-            // 2. Check TURN Relay egress
-            sb.AppendLine("── TURN Relay Egress ──");
-            try
-            {
-                var turnHost = "world.relay.avd.microsoft.com";
-                var turnIps = await Dns.GetHostAddressesAsync(turnHost);
-                var turnIp = turnIps.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork);
-                sb.AppendLine($"TURN Host: {turnHost}");
-
-                if (turnIp != null)
-                {
-                    sb.AppendLine($"TURN IP: {turnIp}");
-                    bool isW365 = IsInW365Range(turnIp);
-                    var turnRegion = LookupTurnRelayRegion(turnIp);
-                    bool isKnownAzure = turnIp.GetAddressBytes().Length == 4 && knownAzureFirstOctets.Contains(turnIp.GetAddressBytes()[0]);
-
-                    if (isW365)
-                    {
-                        sb.AppendLine($"✓ TURN IP is in W365 range{(turnRegion != null ? $" ({turnRegion})" : "")}");
-                    }
-                    else if (isKnownAzure)
-                    {
-                        sb.AppendLine("✓ TURN IP is in known Azure range");
-                    }
-                    else
-                    {
-                        sb.AppendLine("⚠ TURN IP is NOT in a known Azure range — traffic may be routed outside Azure");
-                        concerns.Add("TURN");
-                    }
-
-                    // VPN routing check
-                    var vpnAdapters = FindVpnAdapters();
-
-                    if (vpnAdapters.Count > 0)
-                    {
-                        var (routedViaVpn, localIp, adapterName) = CheckIfRoutedViaVpn(turnIp, vpnAdapters);
-                        sb.AppendLine($"Local route: {localIp}");
-                        if (routedViaVpn)
-                        {
-                            sb.AppendLine($"⚠ Traffic to TURN routes via VPN adapter: {adapterName}");
-                            concerns.Add("VPN-routed TURN");
-                        }
-                        else
-                        {
-                            sb.AppendLine("✓ Traffic to TURN does not route via VPN adapter");
-                        }
-                    }
-                }
-                else
-                {
-                    sb.AppendLine("⚠ Could not resolve TURN relay address");
-                }
-            }
-            catch (Exception ex) { sb.AppendLine($"TURN check failed: {ex.Message}"); }
-
-            // 3. Compare Azure region of the Cloud PC with gateway/relay region
-            if (_azureVmRegion != null)
-            {
-                sb.AppendLine();
-                sb.AppendLine($"── Region Comparison ──");
-                sb.AppendLine($"Cloud PC region: {_azureVmRegion}");
-                // The gateway/turn region lookups above will show nearby region info
-            }
-
-            result.DetailedInfo = sb.ToString().Trim();
-            if (concerns.Count > 0)
-            {
-                result.Status = "Warning";
-                result.ResultValue = $"RDP traffic may egress outside Azure: {string.Join(", ", concerns)}";
-                result.RemediationText = "RDP traffic from the Cloud PC appears to be routed outside Azure via VPN/SWG. " +
-                    "Ensure that 40.64.144.0/20 (Gateway) and 51.5.0.0/16 (TURN) are excluded from VPN tunnel on the Cloud PC. " +
-                    "These ranges should route directly within the Azure network.";
-                result.RemediationUrl = "https://learn.microsoft.com/windows-365/enterprise/optimization-of-rdp#3-local-network-egress";
-            }
-            else
-            {
-                result.Status = "Passed";
-                result.ResultValue = "RDP traffic stays within Azure — no VPN/SWG routing detected";
-            }
-        }
-        catch (Exception ex) { result.Status = "Error"; result.ResultValue = ex.Message; }
-        return result;
-    }
-
-    /// <summary>
     /// C-EP-02: Session Host Required Endpoints — tests all required FQDNs from the Microsoft docs.
     /// AVD base list + W365-specific registration endpoints when _hostType == "cloudpc".
     /// Source: https://learn.microsoft.com/azure/virtual-desktop/required-fqdn-endpoint#session-host-virtual-machines
@@ -11696,6 +10178,7 @@ class Program
 
         string? prevRouteHash = null;
         EnvFingerprint? prevEnv = null;
+        string? previousSockets = null;
         int routeChangeCount = 0;
         var gatewayBaseline = new List<double>();
         var egressTransitions = new EgressTransitionTracker(allowPoolRotation: _isCloudPcMode);
@@ -11728,11 +10211,10 @@ class Program
                     routeChanged = true;
                     routeChangeCount++;
                     anomalies.Add("route");
-                    var sev = routeChangeCount >= 2 ? "critical" : "warning";
                     events.Add(new WatchEvent
                     {
-                        ElapsedSeconds = Math.Round(elapsed, 1), Timestamp = ts, Kind = "anomaly", Severity = sev, Track = "route",
-                        Message = $"W365-relevant route set changed (change #{routeChangeCount}) — the gateway/exclusion routing shifted (direct ⇄ tunnel)."
+                        ElapsedSeconds = Math.Round(elapsed, 1), Timestamp = ts, Kind = "anomaly", Severity = "warning", Track = "route",
+                        Message = $"W365 route table changed (change #{routeChangeCount}). This alone does not establish a tunnel change."
                     });
                 }
                 if (routeHash != "unknown") prevRouteHash = routeHash;
@@ -11803,6 +10285,25 @@ class Program
                             Message = DescribeChange("Active adapters", p.Adapters, env.Adapters) });
                 }
                 prevEnv = env;
+                var currentPath = SampleWindowsPath(gatewayIp, stunEp?.Address);
+                if (routeChanged || environmentChanged || gatewayIp == null || stunEp == null)
+                {
+                    gatewayIp = await RefreshWatchAddress(gatewayHost) ?? gatewayIp;
+                    var relay = await RefreshWatchAddress(stunHost);
+                    if (relay != null) stunEp = new IPEndPoint(relay, 3478);
+                }
+
+                var socketSummary = string.Join(", ", currentPath.Live.Select(s => $"{s.Process} PID {s.Pid}: {s.Local} -> {s.Remote} on {s.Adapter}").Order());
+                if (routeChanged || environmentChanged || (previousSockets != null && previousSockets != socketSummary))
+                {
+                    events.Add(new WatchEvent
+                    {
+                        ElapsedSeconds = Math.Round(elapsed, 1), Timestamp = ts, Kind = "context", Severity = "info", Track = "route",
+                        Message = $"Local routes: TCP {currentPath.Gateway?.Kind ?? "unknown"}, UDP {currentPath.Relay?.Kind ?? "unknown"}. " +
+                            $"Live gateway sockets: {(socketSummary.Length == 0 ? "none observed" : socketSummary)}"
+                    });
+                }
+                previousSockets = socketSummary;
 
                 var egressDecision = egressTransitions.Observe(egress, routeChanged, environmentChanged);
                 if (egressDecision.Kind == EgressTransitionKind.Warning)
@@ -11836,6 +10337,7 @@ class Program
                     LossPct = loss.HasValue ? Math.Round(loss.Value, 1) : null,
                     DnsMs = dns.HasValue ? Math.Round(dns.Value, 1) : null,
                     RouteHash = routeHash,
+                    WindowsPath = currentPath,
                     EgressIp = egress,
                     RouteChanged = routeChanged,
                     Anomalies = anomalies
@@ -11862,15 +10364,10 @@ class Program
         int critEvents = events.Count(e => e.Severity == "critical");
         int warnEvents = events.Count(e => e.Severity == "warning");
         string verdict, summary;
-        if (routeChangeCount >= 2)
+        if (routeChangeCount > 0)
         {
-            verdict = "intermittent-fault";
-            summary = $"Intermittent fault confirmed: the W365-relevant routing changed {routeChangeCount} times during the watch — the session path is flapping (typically a VPN/SWG reconnecting and reprogramming routes).";
-        }
-        else if (routeChangeCount == 1)
-        {
-            verdict = "changed";
-            summary = "The W365 routing path changed once during the watch — a single transition (e.g. a VPN connecting or disconnecting). Review the timeline for the correlated context event.";
+            verdict = critEvents > 0 ? "degraded" : "changed";
+            summary = $"Windows route changes: {routeChangeCount}. Critical events: {critEvents}. Compare timestamps with session quality; a route change alone does not establish a fault.";
         }
         else if (critEvents > 0)
         {
@@ -12053,9 +10550,8 @@ class Program
 
             var targets = new (uint net, int len)[]
             {
-                (IpToUint32(IPAddress.Parse("40.64.0.0")), 13),
-                (IpToUint32(IPAddress.Parse("40.64.144.0")), 20),
-                (IpToUint32(IPAddress.Parse("51.5.0.0")), 16),
+                (IpToUint32(GatewayRange.BaseAddress), GatewayRange.PrefixLength),
+                (IpToUint32(RelayRange.BaseAddress), RelayRange.PrefixLength),
             };
 
             var relevant = new List<string>();
@@ -12071,7 +10567,7 @@ class Program
                     if ((gatewayIp.Value & mask) == r.dest) keep = true;
                 }
                 if (keep)
-                    relevant.Add($"{r.destStr}/{r.prefixLen} via {r.gateway} dev {r.ifIp} m{r.metric}");
+                    relevant.Add($"{r.destStr}/{r.prefixLen} via {r.gateway} dev {r.index} m{r.metric}");
             }
             relevant.Sort(StringComparer.Ordinal);
             var canonical = string.Join("\n", relevant);
@@ -12105,10 +10601,7 @@ class Program
 
     /// <summary>
     /// Reads the IPv4 forwarding table directly via the Win32 IP Helper API.
-    /// Returns the same <see cref="RouteEntry"/> shape as <c>ParseRouteTable</c> so it
-    /// can be a drop-in source, but with no process spawn (sub-millisecond) — used by
-    /// the Session Watch sampler where <c>route.exe</c>'s occasional ~25s stalls would
-    /// otherwise dominate the sample interval.
+    /// Shared by the snapshot and Session Watch to avoid spawning route.exe.
     /// </summary>
     static List<RouteEntry> EnumerateForwardRoutesFast()
     {
@@ -12123,38 +10616,13 @@ class Program
             if (GetIpForwardTable(buffer, ref size, true) != 0) return result; // 0 == NO_ERROR
             int numEntries = System.Runtime.InteropServices.Marshal.ReadInt32(buffer);
 
-            // Map interface index -> primary IPv4 address so the canonical route string
-            // matches the "dev <ifIp>" form used by the route-print parser.
-            var ifMap = new Dictionary<uint, string>();
-            try
-            {
-                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
-                {
-                    try
-                    {
-                        var props = ni.GetIPProperties();
-                        var v4p = props.GetIPv4Properties();
-                        if (v4p == null) continue;
-                        var addr = props.UnicastAddresses
-                            .FirstOrDefault(a => a.Address.AddressFamily == AddressFamily.InterNetwork);
-                        if (addr != null) ifMap[(uint)v4p.Index] = addr.Address.ToString();
-                    }
-                    catch { }
-                }
-            }
-            catch { }
 
             int rowSize = System.Runtime.InteropServices.Marshal.SizeOf<MIB_IPFORWARDROW>();
             IntPtr rowPtr = buffer + 4; // skip the leading dwNumEntries field
             for (int i = 0; i < numEntries; i++)
             {
                 var row = System.Runtime.InteropServices.Marshal.PtrToStructure<MIB_IPFORWARDROW>(rowPtr + i * rowSize);
-                uint dest = IpToUint32(new IPAddress(row.dwForwardDest));
-                uint mask = IpToUint32(new IPAddress(row.dwForwardMask));
-                int prefixLen = MaskToPrefixLen(mask);
-                string gateway = Uint32ToIp(IpToUint32(new IPAddress(row.dwForwardNextHop)));
-                ifMap.TryGetValue(row.dwForwardIfIndex, out var ifIp);
-                result.Add(new RouteEntry(dest, prefixLen, gateway, ifIp ?? "", (int)row.dwForwardMetric1, Uint32ToIp(dest)));
+                result.Add(ToRoute(row));
             }
         }
         finally
@@ -12346,6 +10814,9 @@ class Program
 
 class TestResult
 {
+    public PathEvidence? PathEvidence { get; set; }
+    [JsonIgnore] internal TurnObservation? TurnProbe { get; set; }
+
     [JsonPropertyName("id")]
     public string Id { get; set; } = string.Empty;
 
@@ -12468,6 +10939,7 @@ class WatchOutput
 
 class WatchSample
 {
+    public WindowsPath? WindowsPath { get; set; }
     [JsonPropertyName("timestamp")]
     public DateTime Timestamp { get; set; }
 

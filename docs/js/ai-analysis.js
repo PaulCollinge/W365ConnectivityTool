@@ -641,54 +641,13 @@ function runAnalysisEngine(results) {
     }
 
     // ── 7. VPN / Proxy / SWG ──
-    // L-TCP-07 is authoritative: the scanner walks the routing table, finds the
-    // longest-prefix match for 40.64.144.0/20, 51.5.0.0/16 and the resolved RDP
-    // gateway IP, and reports whether the chosen interface IP belongs to a
-    // tunnel adapter. We key the verdict off the actual marker strings it emits
-    // rather than fuzzy substring matching against resultValue.
-    const vpn = r('L-TCP-07');
-    if (vpn) {
-        const detail = (vpn.detailedInfo || '');
-        const resVal = (vpn.resultValue || '');
-        const tunnelCarriesRdp = /VPN tunnel is carrying W365\/AVD traffic|routes via VPN interface/i.test(detail);
-        const tunnelBypassesRdp = /No W365\/AVD service traffic goes through the VPN tunnel|VPN is active but RDP traffic correctly bypasses it|routes direct via|Split-tunnelled \(direct\)/i.test(detail);
-        const tunnelDivertsRdp = /egresses via an UNRECOGNISED non-primary interface|diverts via an unrecognised non-primary interface/i.test(detail)
-            || /unrecognised interface/i.test(resVal);
-        const vpnDetected = /VPN adapter detected|VPN\/SWG detected|VPN active/i.test(detail) || /\bVPN\b/i.test(resVal);
-
-        // Pull the precise captured CIDRs from the routing analysis so the finding
-        // names exactly what is NOT being bypassed (not just the interceptor name).
-        const grabRanges = (re) => {
-            const m = detail.match(re);
-            if (!m) return [];
-            return m[1].split('\u2014')[0].split(',').map(s => s.trim()).filter(Boolean);
-        };
-        const caughtCidrs = grabRanges(/VPN tunnel is carrying W365\/AVD traffic for:\s*([^\n]+)/i);
-        const divertedCidrs = grabRanges(/egresses via an UNRECOGNISED non-primary interface for:\s*([^\n]+)/i);
-
-        if (tunnelCarriesRdp) {
-            const caughtStr = caughtCidrs.length ? ` Captured by the tunnel: ${caughtCidrs.join(', ')}.` : '';
-            findings.push(finding(SEV.CRITICAL, 'VPN tunnel is carrying Windows 365 RDP traffic',
-                `The local routing table shows W365/AVD ranges or the resolved RDP gateway IP routing through a VPN/SASE tunnel adapter.${caughtStr} ${resVal}`,
-                'Configure split tunnelling to exclude Windows 365 ranges (40.64.144.0/20 TCP/443 and 51.5.0.0/16 UDP/3478) and FQDNs (*.wvd.microsoft.com, *.infra.windows365.microsoft.com, turn.azure.com) from the VPN tunnel. See https://learn.microsoft.com/windows-365/enterprise/azure-network-connections'));
-        } else if (tunnelDivertsRdp) {
-            const divertedStr = divertedCidrs.length ? ` Diverted ranges: ${divertedCidrs.join(', ')}.` : '';
-            findings.push(finding(SEV.WARNING, 'Windows 365 traffic diverts via an unrecognised interface',
-                `The routing table shows W365/AVD ranges egressing on an interface that is neither your direct internet path nor a named VPN adapter \u2014 most likely a VPN/SWG tunnel whose adapter name wasn't recognised.${divertedStr} ${resVal}`,
-                'Confirm what that interface is. If it is a VPN/SWG tunnel, add the listed Windows 365 CIDRs (40.64.144.0/20, 51.5.0.0/16) and FQDNs (*.wvd.microsoft.com, *.infra.windows365.microsoft.com, turn.azure.com) to its bypass/exclude list. See https://learn.microsoft.com/windows-365/enterprise/azure-network-connections'));
-        } else if (vpnDetected && tunnelBypassesRdp) {
-            findings.push(finding(SEV.INFO, 'VPN detected \u2014 correctly split-tunnelled',
-                'A VPN/SASE adapter is active, but the local routing table confirms Windows 365 ranges and the RDP gateway IP route outside the tunnel. This is the recommended configuration.',
-                null));
-        } else if (vpnDetected && vpn.status !== 'Passed' && vpn.status !== 'Skipped') {
-            // VPN present, route-table evidence inconclusive
-            findings.push(finding(SEV.WARNING, 'VPN detected \u2014 split tunnelling not confirmed',
-                `A VPN connection is active and route-table evidence for W365 traffic is inconclusive. ${resVal}`,
-                'Configure split tunnelling to exclude Windows 365 FQDNs (*.wvd.microsoft.com, *.infra.windows365.microsoft.com, turn.azure.com) from the VPN tunnel. See https://learn.microsoft.com/windows-365/enterprise/azure-network-connections'));
-        }
+    const paths = rdpPathRows(Object.fromEntries(results.map(t => [t.id, t])));
+    for (const row of paths) {
+        findings.push(finding(row.warning ? SEV.WARNING : SEV.INFO, row.text, row.result.resultValue,
+            'Compare the scanner probe with the session policy. A physical route alone cannot rule out packet forwarding.'));
     }
     const vpnPerf = r('24');
-    if (vpnPerf && vpnPerf.status !== 'Passed' && vpnPerf.status !== 'Skipped') {
+    if (!paths.length && ['Warning', 'Failed'].includes(vpnPerf?.status)) {
         findings.push(finding(vpnPerf.status === 'Failed' ? SEV.CRITICAL : SEV.WARNING,
             'VPN is degrading session performance',
             vpnPerf.resultValue,
@@ -889,7 +848,7 @@ function runAnalysisEngine(results) {
 
     // ── 16. RDP traffic routing (Test 26) ──
     const rdpRoute = r('26');
-    if (rdpRoute && rdpRoute.status !== 'Passed' && rdpRoute.status !== 'Skipped') {
+    if (!paths.length && ['Warning', 'Failed'].includes(rdpRoute?.status)) {
         findings.push(finding(rdpRoute.status === 'Failed' ? SEV.CRITICAL : SEV.WARNING,
             'RDP traffic not routing optimally',
             rdpRoute.resultValue,
@@ -1027,40 +986,12 @@ function runAnalysisEngine(results) {
     //  Cloud PC server-side rules (C-* tests)
     // ═══════════════════════════════════════════════════════════════
 
-    // CPC-1: RDP egress leaving Azure backbone
-    const cpcEgress = r('C-NET-02');
-    if (cpcEgress && cpcEgress.status === 'Warning') {
-        findings.push(finding(SEV.WARNING, 'Cloud PC RDP egress leaving Azure',
-            cpcEgress.resultValue || 'RDP traffic from the Cloud PC is routed outside Azure backbone.',
-            'Check for VPN/proxy/SWG configuration on the Cloud PC that is routing RDP traffic outside Azure. RDP should stay within the Azure backbone for optimal performance.'));
-    } else if (cpcEgress && cpcEgress.status === 'Failed') {
-        findings.push(finding(SEV.CRITICAL, 'Cloud PC RDP egress outside Azure',
-            cpcEgress.resultValue || 'RDP traffic is leaving the Azure backbone — this adds latency and reduces reliability.',
-            'Remove VPN/proxy configuration that routes RDP traffic outside Azure. Configure split tunnelling to exempt RDP destinations.'));
-    }
-
     // CPC-2: TLS inspection on Cloud PC outbound
     const cpcTls = r('C-TCP-06');
     if (cpcTls && (cpcTls.status === 'Warning' || cpcTls.status === 'Failed')) {
         findings.push(finding(SEV.WARNING, 'TLS inspection on Cloud PC',
             'TLS interception detected on the Cloud PC outbound path. This is not supported for RDP connections and degrades performance.',
             'Exempt RDP gateway traffic (*.wvd.microsoft.com) from TLS inspection on any proxy/SWG configured on the Cloud PC.'));
-    }
-
-    // CPC-3: Proxy/VPN on Cloud PC affecting RDP
-    const cpcProxy = r('C-TCP-07');
-    const cpcProxyLegacyFalsePositive = cpcProxy
-        && /^Intercepting RDP traffic \(Diverted route \(unrecognised interface\)\)$/i.test(cpcProxy.resultValue || '')
-        && typeof vpnWarningContradictsDirectRoute === 'function'
-        && vpnWarningContradictsDirectRoute(cpcProxy, results);
-    if (cpcProxyLegacyFalsePositive) {
-        findings.push(finding(SEV.INFO, 'VPN detected — correctly split-tunnelled',
-            'A VPN/SASE adapter is active, but the RDP gateway and excluded W365 routes use the Cloud PC direct interface.',
-            null));
-    } else if (cpcProxy && (cpcProxy.status === 'Warning' || cpcProxy.status === 'Failed')) {
-        findings.push(finding(SEV.WARNING, 'Proxy/VPN detected on Cloud PC',
-            cpcProxy.resultValue || 'A VPN, proxy, or SWG is active on the Cloud PC network path.',
-            'If this is Entra Private Access or Zscaler for general traffic, that is expected. Ensure RDP traffic to W365 gateways is excluded.'));
     }
 
     // CPC-4: DNS hijacking on Cloud PC
@@ -1076,15 +1007,9 @@ function runAnalysisEngine(results) {
     if (cpcNet && cpcNet.status === 'Passed' && cpcNet.resultValue) {
         const orgVal = cpcNet.resultValue.toLowerCase();
         if (!orgVal.includes('microsoft') && !orgVal.includes('azure')) {
-            if (cpcProxyLegacyFalsePositive) {
-                findings.push(finding(SEV.INFO, 'Cloud PC general internet uses a separate egress',
-                    `General internet exits through ${cpcNet.resultValue}, while endpoint-specific routing confirms the RDP gateway and TURN relay remain direct through the Cloud PC Azure NIC.`,
-                    null));
-            } else {
-                findings.push(finding(SEV.INFO, 'Cloud PC public egress is not Microsoft',
-                    `Cloud PC public egress organization: ${cpcNet.resultValue}. This can be caused by a VPN, proxy, SWG, ExpressRoute, or external network peering.`,
-                    'Correlate this public-egress observation with C-TCP-07 and C-NET-02 before changing the VNet or bypass policy.'));
-            }
+            findings.push(finding(SEV.INFO, 'Cloud PC public egress is not Microsoft',
+                `Cloud PC public egress organization: ${cpcNet.resultValue}. This can be caused by a VPN, proxy, SWG, ExpressRoute, or external network peering.`,
+                'Correlate this public-egress observation with C-TCP-07 and C-NET-02 before changing the VNet or bypass policy.'));
         }
     }
 
@@ -1154,14 +1079,6 @@ function runAnalysisEngine(results) {
                 `Client connects to: ${clientGw.resultValue}\nCloud PC connects to: ${cpcGw.resultValue}\nThis is expected if they are in different regions.`,
                 null));
         }
-    }
-
-    // Correlation 7: Both client and Cloud PC have proxy/VPN
-    const clientProxy = r('L-TCP-07');
-    if (clientProxy && cpcProxy && clientProxy.status !== 'Passed' && cpcProxy.status !== 'Passed') {
-        findings.push(finding(SEV.WARNING, 'Proxy/VPN on both client and Cloud PC',
-            'Both the client device and the Cloud PC have proxy or VPN detected. This means RDP traffic traverses two proxy layers, doubling overhead.',
-            'Review if both proxies are necessary. Typically only the client side needs web filtering — the Cloud PC should have direct Azure network access.'));
     }
 
     // Correlation 8: DNS resolver region mismatch — corporate DNS in a different region
@@ -1311,74 +1228,11 @@ function runAnalysisEngine(results) {
             null));
     }
 
-    // Correlation 12: SASE-specific remediation when detected as ISP
-    // Combines three independent signals so the verdict reflects what the tool
-    // actually observed about RDP traffic, not just an ISP string match:
-    //   (a) B-LE-02 — browser ISP/ASN string (HTTPS egress only)
-    //   (b) L-TCP-07 — local route-table inspection of 40.64.144.0/20 and
-    //       51.5.0.0/16 plus the resolved RDP gateway IP. This is authoritative
-    //       for "does the SASE client's tunnel adapter capture RDP?"
-    //   (c) L-TCP-06 / L-UDP-06 / 25 — TLS chain on RDP endpoints. A clean
-    //       Microsoft chain proves SSL inspection is NOT decrypting RDP.
-    if (browserIsp && browserIsp.status === 'Passed') {
-        const ispVal = (browserIsp.resultValue || '').toLowerCase();
-        const saseVendors = {
-            'zscaler':    { name: 'Zscaler' },
-            'netskope':   { name: 'Netskope' },
-            'cloudflare': { name: 'Cloudflare Gateway' }
-        };
-        const detectedSase = Object.keys(saseVendors).find(v => ispVal.includes(v));
-        if (detectedSase) {
-            const sase = saseVendors[detectedSase];
-            // Skip if a TLS-inspection finding for this vendor already fired (Correlation 10)
-            const alreadyFlagged = findings.some(f => f.title.toLowerCase().includes(sase.name.toLowerCase()) && f.severity === 'critical');
-            if (!alreadyFlagged) {
-                // Authoritative signal: route-table evidence from L-TCP-07
-                const proxyVpn = r('L-TCP-07');
-                const pvDetail = ((proxyVpn && (proxyVpn.detailedInfo || proxyVpn.resultValue)) || '');
-                const tunnelCarriesRdp = /VPN tunnel is carrying W365\/AVD traffic|RDP gateway [^\n]+ routes via VPN interface/i.test(pvDetail);
-                const tunnelBypassesRdp = /No W365\/AVD service traffic goes through the VPN tunnel|RDP gateway [^\n]+ routes direct via|VPN is active but RDP traffic correctly bypasses it|Split-tunnelled \(direct\)/i.test(pvDetail);
-
-                // Corroborating signal: TLS chains on RDP endpoints
-                const rdpTlsTests = [r('L-TCP-06'), r('L-UDP-06'), r('25')].filter(Boolean);
-                const rdpTlsClean = rdpTlsTests.length > 0 && rdpTlsTests.every(t => t.status === 'Passed');
-
-                let title, severity, detail;
-                const recommend = 'See https://learn.microsoft.com/windows-365/enterprise/optimization-of-rdp for full RDP optimization guidance.';
-
-                if (tunnelCarriesRdp) {
-                    // Definitive: route table shows the SASE adapter capturing W365 ranges
-                    severity = SEV.CRITICAL;
-                    title = `${sase.name} tunnel is carrying Windows 365 RDP traffic`;
-                    detail = `The local routing table shows W365/AVD ranges (40.64.144.0/20 and/or 51.5.0.0/16) or the resolved RDP gateway IP routing through the ${sase.name} tunnel adapter. `
-                        + 'RDP traffic should bypass SASE tunnels — tunneling adds latency and can break UDP/3478 transport. '
-                        + 'See L-TCP-07 details for the exact routes observed.';
-                } else if (tunnelBypassesRdp && rdpTlsClean) {
-                    // Definitive: routes direct AND TLS chain on RDP endpoints is unmodified Microsoft
-                    severity = SEV.INFO;
-                    title = `${sase.name} detected, but RDP traffic bypasses it correctly`;
-                    detail = `${sase.name} is on your HTTPS egress path (resolved as ISP via B-LE-02), but the local routing table (L-TCP-07) shows W365/AVD ranges and the RDP gateway routing direct, and TLS chains on RDP endpoints are unmodified Microsoft certificates. `
-                        + 'This is the supported configuration: SASE for general internet, direct egress for RDP.';
-                } else if (tunnelBypassesRdp) {
-                    // Routes direct, but TLS evidence inconclusive
-                    severity = SEV.INFO;
-                    title = `${sase.name} detected; RDP appears to route direct`;
-                    detail = `${sase.name} is on your HTTPS egress path. The local routing table (L-TCP-07) shows W365/AVD ranges and the RDP gateway routing outside the ${sase.name} tunnel adapter, which indicates correct bypass for the route-table layer. `
-                        + 'TLS chain corroboration on RDP endpoints was inconclusive (some checks did not pass) — verify L-TCP-06 / L-UDP-06 separately to rule out inline SSL inspection.';
-                } else {
-                    // No L-TCP-07 evidence (test missing or didn't run) — fall back to verification prompt
-                    severity = SEV.INFO;
-                    title = `${sase.name} detected as network proxy`;
-                    detail = `${sase.name} resolved as your ISP (B-LE-02), meaning at least your HTTPS traffic to the IP-info service exited via a ${sase.name} PoP. `
-                        + 'The route-table check (L-TCP-07) did not produce a definitive verdict on RDP, so verify manually: '
-                        + '(1) RDP traffic (40.64.144.0/20 TCP/443, 51.5.0.0/16 UDP/3478) is in the bypass/direct policy, '
-                        + '(2) SSL inspection is disabled for *.wvd.microsoft.com and *.avd.microsoft.com, '
-                        + '(3) DNS for *.avd.microsoft.com resolves at the local PoP (not a remote corporate resolver).';
-                }
-
-                findings.push(finding(severity, title, detail, recommend));
-            }
-        }
+    // An ISP match identifies web egress only, not either RDP transport.
+    if (browserIsp?.status === 'Passed' && /zscaler|netskope|prisma access|palo alto|iboss|forcepoint/i.test(browserIsp.resultValue)) {
+        findings.push(finding(SEV.INFO, 'Secure web gateway indicated for HTTPS',
+            `HTTPS egress: ${browserIsp.resultValue}. This does not establish how Windows App connects.`,
+            'Compare the gateway TCP and TURN UDP evidence with per-application forwarding logs.'));
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -1392,7 +1246,7 @@ function runAnalysisEngine(results) {
     const passed = results.filter(x => x.status === 'Passed').length;
     const total = results.length;
 
-    if (failed === 0 && warned === 0) {
+    if (total > 0 && passed === total && !paths.some(p => p.warning || ['Unknown', 'Not tested'].includes(p.verdict))) {
         findings.push(finding(SEV.INFO, 'All tests passed',
             `${passed} of ${total} tests passed with no warnings or failures. Your connectivity to Windows 365 looks healthy.`,
             null));

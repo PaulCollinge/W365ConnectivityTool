@@ -46,6 +46,11 @@ function createMap(dashboard) {
         update(results) { context.updateMapTurnCard(results); },
         updateDns(results) { context.updateMapDnsCard(results); },
         updateSecurity(results) { context.updateMapSecurityBar(results); },
+        paths(lookup) { return context.rdpPathRows(lookup); },
+        analyse(results) {
+            vm.runInContext(readFileSync(path.join(root, 'js', 'ai-analysis.js'), 'utf8'), context);
+            return context.runAnalysisEngine(results).findings;
+        },
         setCpcMode(value) { context.cloudPcMode = value; },
         setHostType(value) { context.hostType = value; },
         element(id) { return elements.get(id); },
@@ -54,6 +59,28 @@ function createMap(dashboard) {
         classes(id) { return elements.get(`map-turn-${id}`).className; }
     };
 }
+
+test('main: inconclusive routing is neither an all-clear nor a routing fault', () => {
+    const findings = createMap('').analyse([
+        { id: 'L-UDP-07', status: 'Info', pathEvidence: { verdict: 'Unknown' }, resultValue: 'No route' },
+        { id: '26', status: 'Info', resultValue: 'Unknown' }
+    ]);
+    assert.deepEqual(Array.from(findings, f => [f.severity, f.title]), [['info', 'Client UDP probe: Unknown']]);
+});
+
+test('main: client and host route verdicts stay independent and do not parse vendor names', () => {
+    const map = createMap('');
+    const rows = map.paths({
+        'L-TCP-07': { status: 'Warning', detailedInfo: 'Zscaler active', pathEvidence: { verdict: 'Mixed routes' } },
+        'L-UDP-07': { status: 'Info', pathEvidence: { verdict: 'Unknown' } },
+        'C-TCP-07': { status: 'Passed', resultValue: 'VPN correctly bypassed' },
+        'C-UDP-07': { status: 'Warning', pathEvidence: { verdict: 'Likely tunnelled' } }
+    });
+    assert.deepEqual(Array.from(rows, r => [r.label, r.verdict, r.warning]), [
+        ['Client TCP', 'Mixed routes', true], ['Client UDP', 'Unknown', false],
+        ['Host TCP', 'Unknown', false], ['Host UDP', 'Likely tunnelled', true]
+    ]);
+});
 
 function location(city, slug) {
     return {

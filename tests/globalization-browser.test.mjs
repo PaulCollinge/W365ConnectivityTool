@@ -82,7 +82,7 @@ async function loadProductionHelpers(url) {
     };
 }
 
-async function createShareUrl(url) {
+async function createShareUrl(url, results = sample.results) {
     const { shareLinkCode } = await loadProductionHelpers(url);
     let copiedUrl = '';
     const button = {
@@ -91,7 +91,7 @@ async function createShareUrl(url) {
         classList: { add() {}, remove() {} }
     };
     const context = vm.createContext({
-        allResults: sample.results,
+        allResults: results,
         _importedScanTimestampRaw: sample.timestamp,
         _importedMachineName: sample.machineName,
         btoa,
@@ -146,10 +146,24 @@ async function deflateRawBase64Url(value) {
 
 test('standard and hybrid globalization helpers stay synchronized', async () => {
     const [standard, hybrid] = await Promise.all(appUrls.map(loadProductionHelpers));
-    assert.equal(standard.decoderCode, hybrid.decoderCode);
+    // Only the main scanner has per-transport evidence in the compact schema.
+    assert.equal(standard.decoderCode.replace(/^ +pathEvidence: c\.p,\r?\n/m, ''), hybrid.decoderCode);
     assert.equal(standard.truncationCode, hybrid.truncationCode);
     assert.equal(standard.filenameCode, hybrid.filenameCode);
-    assert.equal(standard.shareLinkCode, hybrid.shareLinkCode);
+    assert.equal(standard.shareLinkCode.replace(/^ +if \(r\.pathEvidence\) obj\.p = .*;\r?\n/m, ''), hybrid.shareLinkCode);
+});
+
+test('main share link preserves routing verdicts without embedding raw socket objects', async () => {
+    const helpers = await loadProductionHelpers(appUrls[0]);
+    const pathEvidence = { verdict: 'Unknown', route: 'Physical', live: [{ pid: 123 }] };
+    const link = new URL(await createShareUrl(appUrls[0], [{ ...sample.results[0], pathEvidence }]));
+    const decoded = await helpers.decodeCompressedHash(link.hash.slice('#zresults='.length));
+    assert.deepEqual({ ...decoded.results[0].pathEvidence }, { verdict: 'Unknown', route: 'Physical' });
+    const context = vm.createContext({ truncateUnicode: helpers.truncateUnicode });
+    vm.runInContext(section(helpers.source, 'function sanitizePathEvidence', 'function sanitizeImportedResult'), context);
+    assert.equal(context.sanitizePathEvidence({ verdict: 'Verified direct' }), undefined);
+    assert.equal(context.sanitizePathEvidence(decoded.results[0].pathEvidence).live.length, 0);
+    assert.equal(context.sanitizePathEvidence(pathEvidence).live[0].pid, 123);
 });
 
 for (const url of appUrls) {

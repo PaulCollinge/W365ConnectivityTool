@@ -194,12 +194,11 @@ these:
 
 - **Use the strongest signal available, not the most convenient one.** Before
   inferring a property from a weaker probe, grep all existing tests for direct
-  evidence. Example: "is RDP egressing via the corporate ZTNA tunnel?" is
-  answered authoritatively by the route table captured in `L-TCP-07` (does
-  the tunnel adapter capture `40.64.144.0/20`, `51.5.0.0/16`, or the resolved
-  RDP gateway IP?). Inferring it from `B-LE-02` (the browser's ISP string) is
-  a heuristic and should only be used to corroborate, not as the primary
-  decision input.
+  evidence. Keep `pathEvidence` separate for gateway TCP (`40.64.144.0/20`)
+  and TURN UDP (`51.5.0.0/16`) on each side. Windows routes describe local
+  selection, not subsequent forwarding. A proxy accepting a scanner probe
+  does not establish the Windows App policy. Never promote a physical route,
+  the browser ISP or an unknown result to verified session bypass.
 - **Findings labelled with a specific technical cause must be deterministic
   about that cause; otherwise rename the finding to what it actually
   detects.** Example: "different HTTP and STUN egress IPs in the same
@@ -218,8 +217,8 @@ these:
   while TURN went direct). A difference between its reflexive IP and the HTTP
   egress is therefore informational, never a session-quality issue. Use the
   TURN-relay reflexive IP (B-UDP-03 / C-UDP-05) for the RDP-relevant UDP path,
-  and attribute the split to a forwarder only from the scanner's structured
-  "agent running" lines. Do not assume Microsoft-owned (AS8075) egress is the
+  but do not attribute a split to a forwarder from agent presence alone.
+  Do not assume Microsoft-owned (AS8075) egress is the
   host's own: GSA egress is Microsoft-owned too. Compare country/region codes only when
   both sides come from the same GeoIP provider, and pair HTTP/STUN results
   from the same source prefix.
