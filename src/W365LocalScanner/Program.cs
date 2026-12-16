@@ -794,6 +794,7 @@ partial class Program
     static async Task RunSingleTest(TestDefinition test, List<TestResult> results)
     {
         var result = await RunSingleTestToResult(test);
+        if (test.Id is "L-TCP-04" or "C-TCP-04") _gatewayProbe = result.GatewayProbe;
         if (test.Id is "L-TCP-07" or "C-TCP-07") _gatewayPath = result;
         if (test.Id is "L-UDP-07" or "C-UDP-07") _relayPath = result;
         if (test.Id is "L-UDP-03" or "C-UDP-03") _turnProbe = result.TurnProbe;
@@ -3883,6 +3884,9 @@ partial class Program
                     using var cts = new CancellationTokenSource(5000);
                     await tcp.ConnectAsync(discoveredGateway, 443, cts.Token);
                     sw.Stop();
+                    if (tcp.Client.RemoteEndPoint is IPEndPoint remote &&
+                        (remote.Address.AddressFamily == AddressFamily.InterNetwork || remote.Address.IsIPv4MappedToIPv6))
+                        result.GatewayProbe = new(discoveredGateway, remote.Address.MapToIPv4(), sw.ElapsedMilliseconds);
                     sb.AppendLine($"    ✓ TCP connected in {sw.ElapsedMilliseconds}ms");
 
                     var sw2 = Stopwatch.StartNew();
@@ -5417,7 +5421,7 @@ partial class Program
                             rttMs = sw.ElapsedMilliseconds;
                             responseBytes = response.Value.Buffer.Length;
                             var mapped = ParseStunMappedAddress(response.Value.Buffer);
-                            result.TurnProbe = new(ip, mapped != null && IPEndPoint.TryParse(mapped, out var observed) ? observed.Address : null);
+                            result.TurnProbe = new(ip, mapped != null && IPEndPoint.TryParse(mapped, out var observed) ? observed.Address : null, rttMs);
                             thisReachable = true;
                         }
                         // else: timeout — retry
@@ -6512,7 +6516,7 @@ partial class Program
             var sb = new StringBuilder();
             bool udpConnected = false, udpFailed = false, shortpathConnected = false, hasConnection = false;
             string protocol = "";
-            string shortpathType = "";     // "Managed (direct UDP 3390)", "Managed (ICE/STUN)", "Public (TURN relay)"
+            string shortpathType = "";
             string shortpathEndpoint = ""; // IP:port of the Shortpath peer
 
             // 1. Try RdpCoreTS (inside remote session)
@@ -6521,6 +6525,7 @@ partial class Program
                 const string logName = "Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational";
                 var query = new EventLogQuery(logName, PathType.LogName,
                     "*[System[(EventID=131 or EventID=135 or EventID=137 or EventID=138 or EventID=140 or EventID=141 or EventID=142 or EventID=143) and TimeCreated[timediff(@SystemTime) <= 86400000]]]");
+                query.ReverseDirection = true;
                 using var reader = new EventLogReader(query);
                 EventRecord? record;
                 int count = 0;
@@ -6549,7 +6554,7 @@ partial class Program
                         if (msg.Length is > 0 and < 300)
                             sb.AppendLine($"    {msg}");
                         if (eid == 131) hasConnection = true;
-                        if (eid is 137 or 138 or 143)
+                        if (eid is 138 or 143)
                         {
                             shortpathConnected = true;
                             protocol = "UDP (RDP Shortpath)";
@@ -6564,18 +6569,20 @@ partial class Program
                                 shortpathEndpoint = $"{spIp}:{spPort}";
                                 if (IsPrivateIp(spIp))
                                 {
-                                    shortpathType = spPort == 3390 ? "Managed (RDP Shortpath for managed networks, direct UDP 3390 — optional)" : $"Managed (ICE/STUN, port {spPort})";
+                                    shortpathType = $"Private endpoint, port {spPort}";
                                     protocol = $"UDP Shortpath — {shortpathType}";
                                 }
                                 else
                                 {
-                                    shortpathType = spPort == 3478 ? "Public (TURN relay)" : $"Public (port {spPort})";
+                                    shortpathType = spPort == 3478 && IPAddress.TryParse(spIp, out var peer) && InRange(peer, true)
+                                        ? "Public (TURN relay)" : $"Public endpoint, port {spPort}";
                                     protocol = $"UDP Shortpath — {shortpathType}";
                                 }
                             }
                         }
                         if (eid == 141) { udpConnected = true; protocol = "UDP (RDP Shortpath)"; }
                         if (eid == 142) { udpFailed = true; protocol = "TCP (Reverse Connect)"; }
+                        if (eid is 131 or 135 or 138 or 141 or 142 or 143) break;
                     }
                 }
                 if (count == 0) sb.AppendLine("  (no events)");
@@ -6590,6 +6597,7 @@ partial class Program
                 const string logName = "Microsoft-Windows-TerminalServices-RDPClient/Operational";
                 var query = new EventLogQuery(logName, PathType.LogName,
                     "*[System[TimeCreated[timediff(@SystemTime) <= 86400000]]]");
+                query.ReverseDirection = true;
                 using var reader = new EventLogReader(query);
                 EventRecord? record;
                 int count = 0;
@@ -6619,25 +6627,21 @@ partial class Program
                             if (count <= 15) sb.AppendLine($"  [{record.TimeCreated:HH:mm:ss}] {label}");
                             if (count <= 15 && msg.Length is > 0 and < 200)
                                 sb.AppendLine($"    {msg}");
-                            if (eid == 1024) hasConnection = true;
-                            // Detect UDP transport using event IDs (locale-independent)
-                            // Event 1103 = Multi-transport Established (UDP connected)
-                            // Event 1105 = Multi-transport Info (UDP status update)
-                            if (eid is 1103 or 1105)
+                            if (eid is 1024 or 1026) break;
+                            hasConnection = true;
+                            if (eid == 1103)
                             {
                                 udpConnected = true;
                                 protocol = "UDP (RDP Shortpath)";
+                                break;
                             }
-                            // Also check message text for "UDP"/"Shortpath" as supplementary signal
-                            else if (msg.Contains("UDP", StringComparison.OrdinalIgnoreCase) ||
-                                msg.Contains("Shortpath", StringComparison.OrdinalIgnoreCase))
+                            if ((msg.Contains("UDP", StringComparison.OrdinalIgnoreCase) ||
+                                 msg.Contains("Shortpath", StringComparison.OrdinalIgnoreCase)) &&
+                                (msg.Contains("fail", StringComparison.OrdinalIgnoreCase) ||
+                                 msg.Contains("Fehler", StringComparison.OrdinalIgnoreCase)))
                             {
-                                // Event 1102 = Multi-transport Initiated means UDP was attempted
-                                if (eid == 1102)
-                                { udpConnected = true; protocol = "UDP (RDP Shortpath)"; }
-                                else if (msg.Contains("fail", StringComparison.OrdinalIgnoreCase) ||
-                                         msg.Contains("Fehler", StringComparison.OrdinalIgnoreCase))
-                                { udpFailed = true; if (string.IsNullOrEmpty(protocol)) protocol = "TCP (Reverse Connect)"; }
+                                udpFailed = true;
+                                break;
                             }
                         }
                     }
@@ -6649,7 +6653,7 @@ partial class Program
             // Local UDP listeners and TCP connections cannot establish the remote UDP peer.
             if (_gatewayPath?.PathEvidence is { } snapshot)
                 foreach (var socket in snapshot.Live)
-                    sb.AppendLine($"Observed gateway TCP: {socket.Process} PID {socket.Pid}, {socket.Local} -> {socket.Remote} ({socket.Adapter})");
+                    sb.AppendLine($"Observed {socket.Kind} TCP: {socket.Process} PID {socket.Pid}, {socket.Local} -> {socket.Remote} ({socket.Adapter})");
 
             // 4. Check RemoteFX UDP bandwidth if inside remote session
             if (IsRemoteSession())
@@ -6679,26 +6683,22 @@ partial class Program
                 if (!string.IsNullOrEmpty(shortpathType))
                 {
                     result.ResultValue = $"UDP Shortpath — {shortpathType} ⚡";
-                    sb.AppendLine($"\n✓ Session is using UDP transport (RDP Shortpath).");
+                    sb.AppendLine("\nUDP transport observed in recent RDP activity.");
                     sb.AppendLine($"  Type: {shortpathType}");
                     if (!string.IsNullOrEmpty(shortpathEndpoint))
                         sb.AppendLine($"  Endpoint: {shortpathEndpoint}");
-                    if (shortpathType.Contains("Managed"))
-                        sb.AppendLine("  ✓ Direct private connectivity — lowest latency path");
-                    else
-                        sb.AppendLine("  ✓ Relayed via TURN — good, but managed network may offer lower latency");
                 }
                 else
                 {
                     result.ResultValue = "UDP (RDP Shortpath) ⚡";
-                    sb.AppendLine("\n✓ Session is using UDP transport (RDP Shortpath).");
+                    sb.AppendLine("\nUDP transport observed in recent RDP activity.");
                 }
             }
             else if (udpFailed)
             {
                 result.Status = "Warning";
-                result.ResultValue = "TCP (UDP failed)";
-                sb.AppendLine("⚠ UDP connection failed — session fell back to TCP.");
+                result.ResultValue = "UDP failure recorded (possible TCP fallback)";
+                sb.AppendLine("⚠ A recent UDP attempt failed. Check the current transport in Windows App.");
                 sb.AppendLine();
                 sb.AppendLine("W365 supports three RDP connectivity methods:");
                 sb.AppendLine("  1. TCP Reverse Connect (443) — always used initially");
@@ -6725,7 +6725,7 @@ partial class Program
                 }
                 else
                 {
-                    result.Status = "Passed";
+                    result.Status = "Info";
                     result.ResultValue = "Connection detected — transport undetermined";
                     sb.AppendLine("ℹ RDP connection found but transport type could not be determined.");
                     sb.AppendLine("  Re-run while actively connected for more detailed results.");
@@ -10293,14 +10293,14 @@ partial class Program
                     if (relay != null) stunEp = new IPEndPoint(relay, 3478);
                 }
 
-                var socketSummary = string.Join(", ", currentPath.Live.Select(s => $"{s.Process} PID {s.Pid}: {s.Local} -> {s.Remote} on {s.Adapter}").Order());
+                var socketSummary = string.Join(", ", currentPath.Live.Select(s => $"{s.Kind}: {s.Process} PID {s.Pid}: {s.Local} -> {s.Remote} on {s.Adapter} {s.Listener}".Trim()).Order());
                 if (routeChanged || environmentChanged || (previousSockets != null && previousSockets != socketSummary))
                 {
                     events.Add(new WatchEvent
                     {
                         ElapsedSeconds = Math.Round(elapsed, 1), Timestamp = ts, Kind = "context", Severity = "info", Track = "route",
                         Message = $"Local routes: TCP {currentPath.Gateway?.Kind ?? "unknown"}, UDP {currentPath.Relay?.Kind ?? "unknown"}. " +
-                            $"Live gateway sockets: {(socketSummary.Length == 0 ? "none observed" : socketSummary)}"
+                            $"Live RDP client sockets: {(socketSummary.Length == 0 ? "none observed" : socketSummary)}"
                     });
                 }
                 previousSockets = socketSummary;
@@ -10816,6 +10816,7 @@ class TestResult
 {
     public PathEvidence? PathEvidence { get; set; }
     [JsonIgnore] internal TurnObservation? TurnProbe { get; set; }
+    [JsonIgnore] internal GatewayObservation? GatewayProbe { get; set; }
 
     [JsonPropertyName("id")]
     public string Id { get; set; } = string.Empty;

@@ -55,6 +55,8 @@ function updateConnectivityMap(results) {
         updateMapAzureCard(lookup);
         updateMapVpnOverlay(lookup);
         updateMapTlsOverlay(lookup);
+    } else {
+        updateMapVpnSummary(false, '', lookup);
     }
 
     if (typeof applyAutomaticTextDirection === 'function') {
@@ -1962,10 +1964,28 @@ function rdpPathRows(lookup) {
             const evidence = result.pathEvidence;
             const label = `${side === 'L' ? 'Client' : 'Host'} ${protocol}`;
             const verdict = evidence?.verdict || (result.status === 'Skipped' ? 'Not tested' : 'Unknown');
-            const warning = ['Confirmed proxy', 'VPN adapter match', 'Likely tunnelled', 'Mixed routes'].includes(verdict)
+            const warning = ['Confirmed proxy', 'VPN adapter match', 'VPN route selected', 'Likely tunnelled', 'Mixed routes', 'Conflicting evidence'].includes(verdict)
                 || (!evidence && ['Warning', 'Failed'].includes(result.status));
+            const direct = verdict === 'Appears direct';
             const scope = verdict === 'VPN adapter match' ? 'live socket' : 'probe';
-            rows.push({ label, verdict, warning, result, text: `${label} ${scope}: ${verdict}` });
+            const summary = verdict === 'Confirmed proxy' ? 'Proxy accepted the scanner test'
+                : verdict === 'VPN adapter match' ? 'Live gateway socket matches a VPN adapter'
+                : verdict === 'Unknown' ? 'Inconclusive' : verdict;
+            let text = `${label} ${scope}: ${summary}`;
+            const sameIp = protocol === 'UDP' && !!evidence?.turn?.address && evidence.turn.address === evidence.https?.address;
+            const physical = verdict === 'Unknown' && evidence?.route === 'Physical';
+            const showRoute = physical && !sameIp;
+            const showProxy = showRoute && protocol === 'TCP' && evidence.proxy === 'Direct';
+            if (physical) {
+                if (showProxy) {
+                    text = `${label}: Windows chose a physical adapter; no proxy selected for the gateway test`;
+                } else if (sameIp) {
+                    text = `${label}: TURN and HTTPS saw the same public IP`;
+                } else {
+                    text = `${label}: Windows selected a physical adapter`;
+                }
+            }
+            rows.push({ label, verdict, warning, result, text, sameIp, direct, summary });
         }
     }
     return rows;
@@ -2040,7 +2060,7 @@ function updateMapSecurityBar(lookup) {
             const warn = paths.some(p => p.warning);
             badge.className = 'security-badge ' + (warn ? 'warn' : 'info');
             icon.textContent = warn ? '⚠' : 'ℹ';
-            text.textContent = paths.map(p => p.text).join(' · ');
+            text.textContent = paths.map(p => `${p.label}: ${p.summary}`).join(' · ');
             badge.title = paths.map(p => p.result.resultValue).join('\n');
         }
     } else if (swg.present && (!proxy || proxy.status === 'Passed' || proxy.status === 'NotRun')) {
@@ -2557,12 +2577,18 @@ function updateMapVpnSummary(vpnDetected, vpnLabel, lookup) {
     if (!el) return;
     const paths = rdpPathRows(lookup);
     if (paths.length) {
-        el.className = 'map-vpn-summary';
-        el.textContent = paths.map(p => p.text).join(' · ');
+        el.className = 'map-vpn-summary routing-summary';
+        el.replaceChildren(...paths.map(p => {
+            const chip = document.createElement('span');
+            chip.className = 'vpn-sum-chip' + (p.warning ? ' vpn-sum-chip-warn' : p.direct ? ' vpn-sum-chip-good' : '');
+            chip.textContent = `${p.label} ${p.label.endsWith('TCP') ? '443' : '3478'}: ${p.summary}`;
+            chip.title = p.result.resultValue || p.text;
+            return chip;
+        }));
         return;
     }
 
-    el.className = 'map-vpn-summary';
+    el.className = vpnDetected ? 'map-vpn-summary' : 'map-vpn-summary hidden';
     el.textContent = vpnDetected
         ? `${vpnLabel || 'Unusual HTTPS route'} â€” check gateway TCP and TURN UDP separately with the scanner.`
         : '';

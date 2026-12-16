@@ -1217,14 +1217,15 @@ async function parseLocalJsonFile(file) {
 function sanitizePathEvidence(p) {
     if (!p || typeof p !== 'object') return undefined;
     const verdicts = ['Confirmed proxy', 'VPN adapter match', 'Likely tunnelled',
-        'Mixed routes', 'Unknown', 'Not tested', 'Likely bypassed'];
+        'VPN route selected', 'Mixed routes', 'Conflicting evidence', 'Unknown', 'Not tested', 'Likely bypassed', 'Appears direct'];
     if (!verdicts.includes(p.verdict)) return undefined;
     const text = value => typeof value === 'string' ? truncateUnicode(value, 500) : undefined;
     const strings = values => Array.isArray(values) ? values.slice(0, 100).map(text).filter(Boolean) : [];
-    const egress = e => e && { address: text(e.address), organization: text(e.organization), classification: text(e.classification) };
+    const egress = e => e && { address: text(e.address), organization: text(e.organization), classification: text(e.classification), location: text(e.location) };
     const rows = (values, map) => Array.isArray(values) ? values.slice(0, 512).filter(x => x && typeof x === 'object').map(map) : [];
     return {
         scope: text(p.scope), verdict: p.verdict, route: text(p.route), host: text(p.host),
+        endpoint: text(p.endpoint), rttMs: Number.isFinite(p.rttMs) && p.rttMs >= 0 ? p.rttMs : undefined,
         proxy: text(p.proxy), winHttp: text(p.winHttp), systemProxy: text(p.systemProxy),
         connectAccepted: typeof p.connectAccepted === 'boolean' ? p.connectAccepted : undefined,
         incomplete: p.incomplete === true,
@@ -1232,7 +1233,8 @@ function sanitizePathEvidence(p) {
         routes: rows(p.routes, r => ({ destination: text(r.destination), kind: text(r.kind), adapter: text(r.adapter),
             interfaceIndex: Number.isInteger(r.interfaceIndex) ? r.interfaceIndex : undefined, nextHop: text(r.nextHop) })),
         live: rows(p.live, r => ({ process: text(r.process), pid: Number.isInteger(r.pid) ? r.pid : undefined,
-            local: text(r.local), remote: text(r.remote), adapter: text(r.adapter), vpn: r.vpn === true }))
+            local: text(r.local), remote: text(r.remote), adapter: text(r.adapter), vpn: r.vpn === true,
+            kind: text(r.kind), listener: text(r.listener) }))
     };
 }
 
@@ -2105,7 +2107,7 @@ async function generateExportText() {
     const reportTurnIp = extractTurnReflexiveIp(allResults, ['B-UDP-03']);
     const reportSwgAgent = detectSwgForwardingAgent(allResults);
     let reportTurnSplit = false;
-    if (reportHttpIp && reportStunIp && reportHttpIp !== reportStunIp) {
+    if (reportHttpIp && reportStunIp && reportHttpIp !== reportStunIp && !r('L-UDP-07')?.pathEvidence) {
         const [stunGeo, httpGeo] = await Promise.all([lookupIpGeo(reportStunIp), lookupIpGeo(reportHttpIp)]);
         reportStunCountry = stunGeo.country || '';
         reportStunCity = stunGeo.city || '';
@@ -2124,6 +2126,13 @@ async function generateExportText() {
         reportCgnHops = findCgnHopsInTraceroute(allResults);
     }
 
+    for (const row of rdpPathRows(Object.fromEntries(allResults.map(t => [t.id, t])))) {
+        if (!row.result.pathEvidence) continue;
+        lines.push(`    ${row.text}`);
+        for (const [name, value] of Object.entries(pathFields(row.result.pathEvidence))) {
+            if (value && name !== 'Assessment') lines.push(`      ${name}: ${value}`);
+        }
+    }
     if (tcpTls || tcpDns || tcpVpn || (reportHttpIp && reportStunIp)) {
         lines.push(`  TCP-based RDP Path Optimisation:`);
         if (tcpTls) {
@@ -2134,7 +2143,7 @@ async function generateExportText() {
             const icon = tcpDns.status === 'Passed' ? '✓' : '⚠';
             lines.push(`    ${icon} DNS Hijacking:    ${tcpDns.resultValue}`);
         }
-        if (tcpVpn) lines.push(`    Gateway routing:     ${tcpVpn.resultValue}`);
+        if (tcpVpn && !tcpVpn.pathEvidence) lines.push(`    Gateway routing:     ${tcpVpn.resultValue}`);
         if (reportHttpIp && reportStunIp && !r('L-UDP-07')?.pathEvidence) {
             const httpLabel = formatGeoLabel(reportHttpCity, reportHttpCountry);
             const stunLabel = formatGeoLabel(reportStunCity, reportStunCountry);
@@ -2206,7 +2215,7 @@ async function generateExportText() {
     if (reportNatLine || turnTls || turnVpn || reportIsCgnat) {
         lines.push(`  UDP-based RDP Path Optimisation:`);
         if (reportNatLine) lines.push(reportNatLine);
-        if (turnVpn) lines.push(`    TURN routing:        ${turnVpn.resultValue}`);
+        if (turnVpn && !turnVpn.pathEvidence) lines.push(`    TURN routing:        ${turnVpn.resultValue}`);
         if (turnTls) {
             const icon = turnTls.status === 'Passed' ? '✓' : '⚠';
             lines.push(`    ${icon} TLS Inspection:   ${turnTls.resultValue}`);
@@ -2845,11 +2854,41 @@ async function importBaselineResults(event) {
         if (!baselineResults) { alert('Invalid baseline file. Expected a W365 Connectivity JSON export.'); return; }
         const baselineMachine = data.machineName || 'Baseline';
         const baselineDate   = data.timestamp ? new Date(data.timestamp).toLocaleString() : file.name;
-        renderComparison(baselineResults, baselineMachine, baselineDate);
+        renderComparison(baselineResults.slice(0, MAX_IMPORT_RESULTS).map(sanitizeImportedResult).filter(Boolean), baselineMachine, baselineDate);
     } catch (e) {
         alert(`Error reading baseline file: ${e.message}`);
     }
     event.target.value = '';
+}
+
+function pathFields(p) {
+    const adapters = [...new Set((p.routes || []).map(r => `${r.adapter} (${r.kind})`))].sort();
+    const egress = e => e && [e.address, e.organization, e.location, e.classification].filter(Boolean).join(' · ');
+    return {
+        'Assessment': p.verdict,
+        'Windows route': p.route,
+        'Adapter for tested IP': p.endpoint && p.routes?.find(r => r.destination === p.endpoint)?.adapter,
+        'Route adapters': adapters.join(', '),
+        'Service': p.host,
+        'Tested IP': p.endpoint,
+        'Response time': p.rttMs != null ? `${p.rttMs} ms` : '',
+        'Scanner proxy': p.proxy,
+        'User proxy / PAC': p.systemProxy,
+        'WinHTTP': p.winHttp,
+        'HTTPS egress': egress(p.https),
+        'TURN egress': egress(p.turn),
+        'Live client connections': (p.live || []).map(s => `${s.kind || 'Gateway'}: ${s.remote} via ${s.adapter}`).sort().join(', '),
+        'Network software': (p.components || []).slice().sort().join(', ')
+    };
+}
+
+function routingChanges(before, after) {
+    if (!before.pathEvidence || !after.pathEvidence || before.id !== after.id || !/^[LC]-(TCP|UDP)-07$/.test(before.id)) return [];
+    const a = pathFields(before.pathEvidence);
+    const b = pathFields(after.pathEvidence);
+    const label = `${before.id.startsWith('L') ? 'Client' : 'Host'} ${before.id.split('-')[1]}`;
+    return Object.keys(a).filter(k => (a[k] || '') !== (b[k] || '')).map(k =>
+        ({ label: `${label} · ${k}`, from: a[k] || 'Not recorded', to: b[k] || 'Not recorded' }));
 }
 
 function renderComparison(baselineResults, baselineMachine, baselineDate) {
@@ -2862,19 +2901,23 @@ function renderComparison(baselineResults, baselineMachine, baselineDate) {
     // Status severity rank: lower = better
     const rank = status => ({ Passed: 0, Info: 1, Warning: 2, Failed: 3, Error: 3 }[status] ?? 4);
 
-    const statusIcon = status => ({ Passed: '✓', Warning: '⚠', Failed: '✗', Error: '!', Skipped: '—' }[status] ?? '?');
+    const statusIcon = status => ({ Passed: '✓', Info: 'ℹ', Warning: '⚠', Failed: '✗', Error: '!', Skipped: '—' }[status] ?? '?');
 
     // Index current results by test ID
-    const currentById = {};
+    const currentById = Object.create(null);
     for (const r of allResults) currentById[r.id] = r;
 
     // Build comparison rows for tests that appear in both
     let fixed = 0, regressed = 0, unchanged = 0;
     const rows = [];
+    const changes = [];
 
     for (const before of baselineResults) {
         const after = currentById[before.id];
         if (!after) continue;
+        const differences = routingChanges(before, after);
+        changes.push(...differences);
+        if (differences.length && before.status === after.status) continue;
         const rBefore = rank(before.status);
         const rAfter  = rank(after.status);
         let change = 'unchanged';
@@ -2894,6 +2937,7 @@ function renderComparison(baselineResults, baselineMachine, baselineDate) {
 
     // Summary chips
     summaryEl.innerHTML = [
+        changes.length ? `<span class="compare-stat unchanged">${changes.length} routing difference${changes.length === 1 ? '' : 's'}</span>` : '',
         fixed      ? `<span class="compare-stat fixed">✓ ${fixed} Fixed</span>` : '',
         regressed  ? `<span class="compare-stat regressed">↑ ${regressed} Regressed</span>` : '',
         unchanged  ? `<span class="compare-stat unchanged">— ${unchanged} Unchanged</span>` : ''
@@ -2921,7 +2965,12 @@ function renderComparison(baselineResults, baselineMachine, baselineDate) {
         </div>`;
     }).join('');
 
-    gridEl.innerHTML = headerRow + dataRows;
+    const routingRows = changes.map(c => `<div class="compare-row">
+        <span class="compare-name">${bidiIsolateHtml(c.label)}</span>
+        <span class="compare-val">${bidiIsolateHtml(c.from)}</span>
+        <span class="compare-val">${bidiIsolateHtml(c.to)}</span>
+        <span class="compare-badge unchanged">Changed</span></div>`).join('');
+    gridEl.innerHTML = headerRow + routingRows + dataRows;
     applyAutomaticTextDirection(panel);
     panel.classList.remove('hidden');
     panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -3295,6 +3344,24 @@ function updateSatelliteBanner(results) {
 }
 
 // ── Key Findings panel (prominent at-a-glance RDP optimization summary) ──
+async function browserStunContext(test, path) {
+    if (test?.status !== 'Passed') return '';
+    const ip = test.detailedInfo?.match(/Reflexive IP:\s*(\S+)/)?.[1];
+    if (!ip) return '';
+    const match = [path.turn, path.https].find(e => e?.address === ip);
+    const relation = ip === path.turn?.address ? 'same IP as TURN' : path.turn ? 'different IP from TURN' : '';
+    let owner = match?.organization;
+    let location = match?.location;
+    if (!match && !test._fromImport && isIpv4(ip) && !isCgnRange(ip) && Number(ip.split('.')[0]) < 224 &&
+        ip.split('.').every(s => Number(s) <= 255 && String(Number(s)) === s) &&
+        !/^(0|10|127|169\.254|192\.168|172\.(1[6-9]|2\d|3[01])|198\.1[89]|192\.0\.[02]|198\.51\.100|203\.0\.113)\./.test(ip)) {
+        const geo = await lookupIpGeo(ip);
+        owner = geo.org;
+        location = [geo.city, geo.country].filter(Boolean).join(', ');
+    }
+    return [ip, owner, location, relation].filter(Boolean).join(' · ');
+}
+
 async function updateKeyFindings(results) {
     const panel = document.getElementById('key-findings');
     const content = document.getElementById('kf-content');
@@ -3691,16 +3758,39 @@ async function updateKeyFindings(results) {
     const routingRows = rdpPathRows(Object.fromEntries(results.map(t => [t.id, t])));
     for (const row of routingRows) {
         const p = row.result.pathEvidence;
-        const detail = p ? [
-            p.route && `Windows route: ${p.route}`,
-            ...(p.live || []).map(x => `${x.process} PID ${x.pid}: ${x.remote} (${x.adapter})`),
-            p.proxy && `Scanner proxy: ${p.proxy}`,
-            p.https && `HTTPS: ${p.https.address} (${p.https.organization || 'owner unknown'})`,
-            p.turn && `TURN probe: ${p.turn.address} (${p.turn.organization || 'owner unknown'})`,
-            ...(p.components || [])
-        ].filter(Boolean).join(' · ') : `Legacy or incomplete result: ${row.result.resultValue}`;
-        add(row.warning ? 'kf-issue' : 'kf-path', `${row.label} routing`, esc(row.text),
-            `${esc(detail)}<br>Scanner probes can differ from Windows App. See ${rdpOptLink}`);
+        const tcp = row.label.endsWith('TCP');
+        const fields = p ? pathFields(p) : {};
+        if (p && row.result.id === 'L-UDP-07') {
+            fields['Browser STUN (not RDP)'] = await browserStunContext(r('B-UDP-01'), p);
+        }
+        const details = Object.entries(fields).filter(([key, value]) => value && key !== 'Assessment')
+            .map(([key, value]) => `${key}: ${esc(value)}`);
+        for (const s of p?.live || []) details.push(esc(`${s.process} PID ${s.pid}: ${s.local} → ${s.remote} ${s.listener || ''}`));
+        const technical = details.length
+            ? `<details><summary>View technical evidence</summary>${details.join('<br>')}<br>${rdpOptLink}</details>` : '';
+        let reason = p ? row.result.resultValue : `Legacy or incomplete result: ${row.result.resultValue || ''}`;
+        if (row.direct) {
+            reason = tcp ? 'Windows selected a physical adapter and no proxy was selected for the gateway test.'
+                : `The TURN test exited through ${p.turn?.organization || p.turn?.address || 'the recorded network'}.` +
+                    (row.sameIp ? ' HTTPS used the same public IP.' : '');
+        } else if (row.verdict === 'Conflicting evidence') {
+            reason = 'The routing evidence disagrees or the configured egress ranges are invalid. Review the observations below.';
+        } else if (row.verdict === 'VPN route selected') {
+            reason = 'Windows selected a VPN adapter, but the scanner did not get a response from the service.';
+        } else if (row.verdict === 'Unknown' && p) {
+            reason = p.live?.some(s => s.kind && s.kind !== 'Gateway')
+                ? 'An RDP client connected to a possible proxy. The destination behind it is unknown.'
+                : 'There is not enough evidence to establish whether this traffic bypassed a VPN or secure gateway.';
+        }
+        const live = fields['Live client connections'];
+        const agent = p?.components?.length && tcp
+            ? `<br>${esc(p.components.map(name => name.replace(/ \([^()]+\)$/, '')).join(' · '))}. This does not mean the software handled RDP.` : '';
+        add(row.warning ? 'kf-issue' : row.direct ? 'kf-direct' : 'kf-path',
+            `${row.label} ${tcp ? '443' : '3478'}`, esc(row.verdict === 'Unknown' ? row.text : row.summary),
+            `${esc(reason)}${live ? `<br>Live client connections: ${esc(live)}` : ''}${agent}${technical}`);
+    }
+    if (routingRows.length && r('17b')?.resultValue && !['NotRun', 'Skipped', 'Pending'].includes(r('17b').status)) {
+        add('kf-path', 'Recent RDP transport', esc(r('17b').resultValue), 'Recent events can include other sessions. Transport type alone does not establish VPN bypass.');
     }
     // ── 8. TLS Inspection ──
     const tlsTcp = r('L-TCP-06');
@@ -3866,7 +3956,7 @@ async function updateKeyFindings(results) {
 
     const attention = rows.filter(it => it.cls === 'kf-error' || it.cls === 'kf-issue');
     const confirmed = rows.filter(it => it.cls === 'kf-pass' || it.cls === 'kf-info');
-    const observations = rows.filter(it => it.cls === 'kf-path');
+    const observations = rows.filter(it => it.cls === 'kf-path' || it.cls === 'kf-direct');
     const okCount = confirmed.length;
 
     // Header: badge, headline + sub-line, tally pills.
@@ -3935,7 +4025,7 @@ async function updateKeyFindings(results) {
     }
 
     const renderRow = it =>
-        `<div class="kf-row ${it.cls === 'kf-path' ? 'kf-info' : it.cls}">` +
+        `<div class="kf-row ${it.cls === 'kf-path' ? 'kf-info' : it.cls === 'kf-direct' ? 'kf-pass' : it.cls}">` +
             `<span class="kf-dot"></span>` +
             `<span class="kf-row-label">${it.label}</span>` +
             `<span class="kf-row-val">${it.value}${it.sub ? `<span class="kf-sub">${it.sub}</span>` : ''}</span>` +

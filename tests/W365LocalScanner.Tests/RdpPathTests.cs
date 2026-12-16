@@ -34,8 +34,13 @@ public sealed class RdpPathTests
         Assert.AreEqual("Unknown", path.Decide(false, true));
         path.WinHttp = "Direct";
         path.Notes.Add("NO_PROXY");
-        Assert.AreEqual("Likely bypassed", path.Decide(false, true));
+        Assert.AreEqual("Unknown", path.Decide(false, true));
+        path.Endpoint = "40.64.145.10";
+        path.RttMs = 12;
+        Assert.AreEqual("Appears direct", path.Decide(false, true));
         path.Components.AddRange(["GlobalProtect", "Zscaler Tunnel"]);
+        Assert.AreEqual("Appears direct", path.Decide(false, true));
+        path.Incomplete = true;
         Assert.AreEqual("Unknown", path.Decide(false, true));
         Assert.AreEqual("Unknown", path.Decide(true, true));
         path.Route = "Unknown";
@@ -67,14 +72,62 @@ public sealed class RdpPathTests
         Assert.AreEqual("Conflicting", Program.ClassifySource(ip, "Zscaler", range, null));
         Assert.AreEqual("VPN/SWG", Program.ClassifySource(ip, null, null, range));
         Assert.AreEqual("Invalid CIDR configuration", Program.ClassifySource(ip, null, range, "invalid"));
-        var path = new PathEvidence { Route = "Physical", Host = "relay" };
+        var path = new PathEvidence { Route = "Physical", Host = "relay", Endpoint = "51.5.0.1", RttMs = 14 };
         path.Turn = path.Https = new(ip.ToString(), null, "Unknown");
         Assert.AreEqual("Unknown", path.Decide(true, true));
         path.Turn = new(ip.ToString(), null, Program.ClassifySource(ip, null, range, null));
-        Assert.AreEqual("Likely bypassed", path.Decide(true, true));
+        Assert.AreEqual("Appears direct", path.Decide(true, true));
         Assert.AreEqual("Unknown", path.Decide(true, false));
         path.Route = "Mixed";
         Assert.AreEqual("Mixed routes", path.Decide(true, true));
+    }
+
+    [TestMethod]
+    public void MatchingIspSupportsTurnButNotApplicationBypass()
+    {
+        var ip = IPAddress.Parse("82.5.17.16");
+        var path = new PathEvidence { Route = "Physical", Host = "relay", Endpoint = "51.5.1.1", RttMs = 10 };
+        path.Components.AddRange(["GSA", "WireGuard"]);
+        path.Turn = path.Https = new(ip.ToString(), "AS5089 Virgin Media", Program.ClassifySource(ip, "AS5089 Virgin Media", null, null));
+        Assert.AreEqual("Appears direct", path.Decide(true, true));
+        Assert.AreEqual("Unknown", path.Decide(false, true));
+        path.Https = new("20.1.2.3", "Microsoft", "Unknown");
+        Assert.AreEqual("Unknown", path.Decide(true, true));
+        path.Https = new("20.1.2.4", "AS22616", Program.ClassifySource(ip, "AS22616", null, null));
+        Assert.AreEqual("Appears direct", path.Decide(true, true));
+        path.Turn = path.Https;
+        Assert.AreEqual("Likely tunnelled", path.Decide(true, true));
+        path.Route = "VPN";
+        path.Turn = new(ip.ToString(), "Example", "Direct");
+        Assert.AreEqual("Conflicting evidence", path.Decide(true, true));
+        Assert.AreEqual("Unknown", path.Decide(true, false));
+        path.Turn = null;
+        path.Endpoint = null;
+        Assert.AreEqual("VPN route selected", path.Decide(true, true));
+    }
+
+    [TestMethod]
+    public void LiveGatewayDisagreementIsNotOverriddenByTheScanner()
+    {
+        var path = new PathEvidence { Route = "VPN", Host = "gateway" };
+        path.Live.Add(new("msrdc", 1, "local", "remote", "Wi-Fi", false));
+        Assert.AreEqual("Conflicting evidence", path.Decide(false, true));
+        path.Route = "Physical";
+        path.Proxy = "http://localhost:9000";
+        path.ConnectAccepted = true;
+        Assert.AreEqual("Conflicting evidence", path.Decide(false, true));
+        path.Live.Add(new("msrdc", 2, "local", "remote", "PANGP", true));
+        Assert.AreEqual("Conflicting evidence", path.Decide(false, true));
+    }
+
+    [TestMethod]
+    public void ClientProxyCandidatesExcludeUnrelatedConnections()
+    {
+        Assert.IsNull(Program.ClassifyClientPeer(IPAddress.Loopback, 5050, false, null));
+        Assert.IsNull(Program.ClassifyClientPeer(IPAddress.Parse("10.1.2.3"), 443, false, null));
+        Assert.AreEqual("Local agent", Program.ClassifyClientPeer(IPAddress.Loopback, 9000, false, "ZSATunnel"));
+        Assert.AreEqual("Configured proxy", Program.ClassifyClientPeer(IPAddress.Parse("10.1.2.3"), 8080, true, null));
+        Assert.AreEqual("Gateway", Program.ClassifyClientPeer(IPAddress.Parse("40.64.145.1"), 443, false, null));
     }
 
     [TestMethod]

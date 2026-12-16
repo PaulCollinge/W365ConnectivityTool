@@ -153,6 +153,25 @@ test('standard and hybrid globalization helpers stay synchronized', async () => 
     assert.equal(standard.shareLinkCode.replace(/^ +if \(r\.pathEvidence\) obj\.p = .*;\r?\n/m, ''), hybrid.shareLinkCode);
 });
 
+test('main: same-status scans expose adapter, proxy, endpoint, latency and provider differences', async () => {
+    const helpers = await loadProductionHelpers(appUrls[0]);
+    const context = vm.createContext({ truncateUnicode: helpers.truncateUnicode });
+    vm.runInContext(section(helpers.source, 'function sanitizePathEvidence', 'function sanitizeImportedResult')
+        + section(helpers.source, 'function pathFields', 'function renderComparison'), context);
+    const scan = (adapter, endpoint, rttMs, proxy, organization) => ({
+        id: 'L-TCP-07', status: 'Passed', pathEvidence: context.sanitizePathEvidence({
+            verdict: 'Appears direct', routes: [{ adapter, destination: endpoint, kind: 'Physical' }],
+            endpoint, rttMs, proxy, https: { organization }
+        })
+    });
+    const a = scan('Wi-Fi', '40.64.144.1', 0, 'Direct', 'Example ISP');
+    const b = scan('Ethernet', '40.64.144.2', 22, 'proxy', 'Example SWG');
+    const changes = context.routingChanges(a, b);
+    assert.deepEqual(Array.from(changes, x => x.to), ['Ethernet', 'Ethernet (Physical)', '40.64.144.2', '22 ms', 'proxy', 'Example SWG']);
+    assert.equal(context.routingChanges(a, a).length, 0);
+    assert.equal(context.routingChanges(a, { ...b, id: 'C-TCP-07' }).length, 0);
+});
+
 test('main share link preserves routing verdicts without embedding raw socket objects', async () => {
     const helpers = await loadProductionHelpers(appUrls[0]);
     const pathEvidence = { verdict: 'Unknown', route: 'Physical', live: [{ pid: 123 }] };

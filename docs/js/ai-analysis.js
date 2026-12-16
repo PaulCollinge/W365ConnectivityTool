@@ -644,7 +644,8 @@ function runAnalysisEngine(results) {
     const paths = rdpPathRows(Object.fromEntries(results.map(t => [t.id, t])));
     for (const row of paths) {
         findings.push(finding(row.warning ? SEV.WARNING : SEV.INFO, row.text, row.result.resultValue,
-            'Compare the scanner probe with the session policy. A physical route alone cannot rule out packet forwarding.'));
+            row.direct ? 'The scanner found no sign of diversion for this test. Application rules may differ.'
+                : 'Compare the scanner probe with the session policy. A physical route alone cannot rule out packet forwarding.'));
     }
     const vpnPerf = r('24');
     if (!paths.length && ['Warning', 'Failed'].includes(vpnPerf?.status)) {

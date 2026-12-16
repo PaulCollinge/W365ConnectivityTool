@@ -2842,6 +2842,16 @@ html.early-cpc-mode #cpc-detected-badge { display: inline-flex !important; }
     flex-wrap: wrap;
 }
 .map-vpn-summary.hidden { display: none; }
+.map-vpn-summary.routing-summary {
+    background: var(--bg-card);
+    border-color: var(--border-muted);
+}
+.routing-summary .vpn-sum-chip:not(.vpn-sum-chip-warn):not(.vpn-sum-chip-good) { border-color: var(--border-muted); }
+.routing-summary .vpn-sum-chip-good {
+    color: var(--green);
+    background: var(--green-bg);
+    border-color: var(--green-border);
+}
 .map-vpn-summary .vpn-sum-icon { font-size: 16px; flex-shrink: 0; }
 .map-vpn-summary .vpn-sum-title { font-weight: 600; color: var(--yellow); margin-right: 4px; }
 .map-vpn-summary .vpn-sum-chip {

@@ -60,12 +60,27 @@ function createMap(dashboard) {
     };
 }
 
+test('main: report physical routes and matching egress without claiming session bypass', () => {
+    const evidence = { verdict: 'Unknown', route: 'Physical', components: ['WireGuard'] };
+    const address = '192.0.2.1';
+    const [tcp, udp, other] = createMap('').paths({
+        'L-TCP-07': { status: 'Info', pathEvidence: { ...evidence, proxy: 'Direct' } },
+        'L-UDP-07': { status: 'Info', pathEvidence: { ...evidence, https: { address }, turn: { address } } },
+        'C-UDP-07': { status: 'Info', pathEvidence: { ...evidence, https: { address } } }
+    });
+    assert.match(tcp.text, /physical adapter.*no proxy/);
+    assert.match(udp.text, /same public IP/);
+    assert.doesNotMatch(other.text, /same public IP/);
+    assert.equal(udp.verdict, 'Unknown');
+    assert.equal(tcp.warning, false);
+});
+
 test('main: inconclusive routing is neither an all-clear nor a routing fault', () => {
     const findings = createMap('').analyse([
         { id: 'L-UDP-07', status: 'Info', pathEvidence: { verdict: 'Unknown' }, resultValue: 'No route' },
         { id: '26', status: 'Info', resultValue: 'Unknown' }
     ]);
-    assert.deepEqual(Array.from(findings, f => [f.severity, f.title]), [['info', 'Client UDP probe: Unknown']]);
+    assert.deepEqual(Array.from(findings, f => [f.severity, f.title]), [['info', 'Client UDP probe: Inconclusive']]);
 });
 
 test('main: client and host route verdicts stay independent and do not parse vendor names', () => {

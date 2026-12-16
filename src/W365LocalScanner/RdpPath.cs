@@ -10,10 +10,12 @@ using System.Text.RegularExpressions;
 
 namespace W365LocalScanner;
 
-internal record TurnObservation(IPAddress Relay, IPAddress? Source);
+internal record GatewayObservation(string Host, IPAddress Address, long RttMs);
+internal record TurnObservation(IPAddress Relay, IPAddress? Source, long RttMs);
 internal record PathRoute(string Destination, string Kind, string Adapter, uint InterfaceIndex, string NextHop);
-internal record LiveGateway(string Process, int Pid, string Local, string Remote, string Adapter, bool Vpn);
-internal record Egress(string Address, string? Organization, string Classification);
+internal record LiveGateway(string Process, int Pid, string Local, string Remote, string Adapter, bool Vpn,
+    string Kind = "Gateway", string? Listener = null);
+internal record Egress(string Address, string? Organization, string Classification, string? Location = null);
 
 internal sealed class PathEvidence
 {
@@ -21,6 +23,8 @@ internal sealed class PathEvidence
     public string Verdict { get; set; } = "Unknown";
     public string Route { get; set; } = "Unknown";
     public string? Host { get; set; }
+    public string? Endpoint { get; set; }
+    public long? RttMs { get; set; }
     public string? Proxy { get; set; }
     public string? WinHttp { get; set; }
     public string? SystemProxy { get; set; }
@@ -35,28 +39,42 @@ internal sealed class PathEvidence
 
     internal string Decide(bool udp, bool targetKnown)
     {
-        if (!udp && Live.Any(x => x.Vpn)) return "VPN adapter match";
+        var gateway = Live.Where(x => x.Kind == "Gateway").ToList();
+        if (!udp && gateway.Any(x => x.Vpn))
+            return gateway.Any(x => !x.Vpn) ? "Conflicting evidence" : "VPN adapter match";
+        if (!udp && gateway.Count > 0 && (Route == "VPN" || ConnectAccepted == true || Proxy is not (null or "Direct" or "Unknown")))
+            return "Conflicting evidence";
         if (!udp && ConnectAccepted == true) return "Confirmed proxy";
-        if (Route == "VPN" || (!udp && Proxy is not (null or "Direct" or "Unknown")))
-            return "Likely tunnelled";
         if (Route == "Mixed") return "Mixed routes";
         if (!targetKnown) return Host == null ? "Not tested" : "Unknown";
+        if (udp && (Turn?.Classification is "Conflicting" or "Invalid CIDR configuration" ||
+            (Route == "VPN" && Turn?.Classification == "Direct"))) return "Conflicting evidence";
+        if (Endpoint == null || RttMs == null) return Route == "VPN" ? "VPN route selected" : "Unknown";
+        if (Route == "VPN" || (!udp && Proxy is not (null or "Direct" or "Unknown")))
+            return "Likely tunnelled";
         if (udp && Turn?.Classification == "VPN/SWG") return "Likely tunnelled";
-        if (Route != "Physical") return "Unknown";
+        if (Route != "Physical" || Incomplete) return "Unknown";
         if (udp)
-            return Turn?.Classification == "Direct" ? "Likely bypassed" : "Unknown";
+        {
+            if (Turn?.Classification == "Direct") return "Appears direct";
+            if (Turn?.Classification == "ISP" && Https != null &&
+                (Https.Classification == "VPN/SWG" && Https.Address != Turn.Address ||
+                 Https.Classification == "ISP" && Https.Address == Turn.Address)) return "Appears direct";
+            return "Unknown";
+        }
         if (Proxy != "Direct" || SystemProxy != "Direct" || WinHttp != "Direct" ||
-            Components.Count > 0 || Live.Any(x => x.Adapter == "Unknown") || Incomplete) return "Unknown";
-        return "Likely bypassed";
+            Live.Any(x => x.Adapter == "Unknown" || x.Kind != "Gateway")) return "Unknown";
+        return "Appears direct";
     }
 
     internal string Describe()
     {
         var lines = new List<string> { $"Target: {Host ?? "not discovered"}; local routes: {Route}" };
+        if (Endpoint != null) lines.Add($"Tested endpoint: {Endpoint}; response: {RttMs} ms");
         if (Proxy != null)
             lines.Add($"Gateway proxy decisions - scanner: {Proxy}; user/PAC: {SystemProxy}; machine WinHTTP: {WinHttp}");
         lines.AddRange(Routes.Select(x => $"{x.Destination}: {x.Kind}, {x.Adapter} (interface {x.InterfaceIndex}, next hop {x.NextHop})"));
-        lines.AddRange(Live.Select(x => $"Live {x.Process} PID {x.Pid}: {x.Local} -> {x.Remote} on {x.Adapter}"));
+        lines.AddRange(Live.Select(x => $"Live {x.Kind}: {x.Process} PID {x.Pid}: {x.Local} -> {x.Remote} on {x.Adapter} {x.Listener}"));
         if (Components.Count > 0) lines.Add("Active components: " + string.Join(", ", Components));
         if (Https != null) lines.Add($"General HTTPS: {Https.Address} ({Https.Organization ?? "owner unavailable"}; {Https.Classification})");
         if (Turn != null) lines.Add($"UDP 3478 probe: {Turn.Address} ({Turn.Organization ?? "owner unavailable"}; {Turn.Classification})");
@@ -70,6 +88,7 @@ partial class Program
 {
     static TestResult? _gatewayPath, _relayPath;
     static TurnObservation? _turnProbe;
+    static GatewayObservation? _gatewayProbe;
     const string RelayName = "world.relay.avd.microsoft.com";
 
     static Task<TestResult> RunProxyVpnDetection() => AssessPath(false);
@@ -101,7 +120,13 @@ partial class Program
         };
         path.Host = udp ? RelayName : (await DiscoverRdpGatewayFromAfd()).host;
         var targets = new HashSet<IPAddress>();
-        if (udp && _turnProbe != null) targets.Add(_turnProbe.Relay);
+        var tested = udp ? _turnProbe?.Relay : _gatewayProbe?.Host == path.Host ? _gatewayProbe?.Address : null;
+        if (tested != null)
+        {
+            targets.Add(tested);
+            path.Endpoint = tested.ToString();
+            path.RttMs = udp ? _turnProbe?.RttMs : _gatewayProbe?.RttMs;
+        }
         if (path.Host != null)
         {
             try
@@ -112,24 +137,30 @@ partial class Program
             }
             catch (Exception ex) when (ex is SocketException or OperationCanceledException)
             {
+                path.Incomplete = true;
                 path.Notes.Add($"DNS lookup unavailable: {ex.Message}");
             }
         }
-        var targetKnown = targets.Count > 0 && targets.All(ip => InRange(ip, udp) || LookupWvdRegionFromServiceTags(ip) != null);
+        var targetKnown = targets.Count > 0 && targets.All(ip => InRange(ip, udp) ||
+            (!udp && !InRange(ip, true) && LookupWvdRegionFromServiceTags(ip) != null));
         if (!targetKnown) path.Notes.Add("Missing or unexpected DNS answer. Check Private Link and service ranges before attributing DNS rewriting.");
+        if (!udp && path.Host != null) await InspectProxy(path, new Uri($"https://{path.Host}"));
         try
         {
             var adapters = ActiveInterfaces();
             var vpn = FindVpnAdapters().Select(n => n.Id).ToHashSet();
             foreach (var n in adapters.Values.Where(n => vpn.Contains(n.Id)))
-                path.Components.Add($"Adapter: {n.Name} ({n.Description})");
+                path.Components.Add($"Active adapter: {n.Name} ({n.Description})");
             var processes = RunningNetworkProcesses();
             foreach (var agent in _networkStackAgents.Where(a => processes.Values.Contains(a.proc, StringComparer.OrdinalIgnoreCase)))
-                path.Components.Add($"{agent.label} ({agent.proc})");
+                path.Components.Add($"Running: {agent.label} ({agent.proc})");
             if (!udp && !_isCloudPcMode)
             {
-                path.Live = ReadLiveGateways(processes, adapters.Values, vpn, path.Notes);
-                path.Incomplete = path.Notes.Count > 0;
+                var before = path.Notes.Count;
+                path.Live = ReadLiveGateways(processes, adapters.Values, vpn, path.Notes, path);
+                path.Incomplete |= path.Notes.Count > before;
+                if (path.Live.Any(x => x.Kind != "Gateway"))
+                    path.Notes.Add("A client connection to a possible proxy does not identify the destination behind it.");
             }
             if (path.Components.Count > 0)
                 path.Notes.Add("Running components do not identify forwarding mode. Zscaler and GlobalProtect can apply per-process exclusions.");
@@ -161,17 +192,16 @@ partial class Program
                 path.Notes.Add($"Firewall rules unavailable: {ex.GetType().Name}");
             }
         }
-        else if (path.Host != null) await InspectProxy(path, new Uri($"https://{path.Host}"));
 
         path.Verdict = path.Decide(udp, targetKnown);
         if (path.Verdict == "VPN adapter match") path.Scope = "Live";
         result.Status = path.Verdict switch
         {
-            "Likely bypassed" => "Passed",
+            "Appears direct" => "Passed",
             "Unknown" or "Not tested" => "Info",
             _ => "Warning"
         };
-        var scope = path.Scope == "Live" ? "Live RDP gateway socket" :
+        var scope = path.Scope == "Live" ? "Live RDP gateway socket" : path.Endpoint == null && path.ConnectAccepted != true ? "Windows routing assessment" :
             udp ? "TURN UDP 3478 probe" : "Gateway TCP 443 probe";
         result.ResultValue = $"{scope}: {path.Verdict} (local route: {path.Route})";
         result.DetailedInfo = path.Describe();
@@ -242,8 +272,11 @@ partial class Program
         }
         if (Matches(directRanges) is not bool direct || Matches(tunnelRanges) is not bool configured)
             return "Invalid CIDR configuration";
-        var tunnel = configured || Regex.IsMatch(owner ?? "", @"\b(Zscaler|Palo Alto Networks|Prisma Access|Netskope|iboss|Forcepoint)\b", RegexOptions.IgnoreCase);
-        return direct && tunnel ? "Conflicting" : direct ? "Direct" : tunnel ? "VPN/SWG" : "Unknown";
+        var tunnel = configured || Regex.IsMatch(owner ?? "", @"\b(AS22616|Zscaler|Palo Alto Networks|Prisma Access|Netskope|iboss|Forcepoint)\b", RegexOptions.IgnoreCase);
+        if (direct || tunnel) return direct && tunnel ? "Conflicting" : direct ? "Direct" : "VPN/SWG";
+        // Access-provider ownership supports a probe assessment, not a claim about a subscriber or application.
+        return Regex.IsMatch(owner ?? "", @"\b(AS5089|Virgin Media|Comcast Cable|Charter Communications|British Telecommunications|Sky UK|Verizon Fios|Deutsche Telekom)\b",
+            RegexOptions.IgnoreCase) ? "ISP" : "Unknown";
     }
 
     static readonly IPNetwork[] NonPublicRanges = new[] {
@@ -259,6 +292,7 @@ partial class Program
         async Task<Egress?> Observe(IPAddress? source)
         {
             string? owner = null;
+            string? location = null;
             try
             {
                 var geo = await FetchGeoIpAsync(source == null ? "https://ipinfo.io/json" : $"https://ipinfo.io/{source}/json",
@@ -268,6 +302,13 @@ partial class Program
                     if (geo.TryGetProperty(key, out var org) && org.ValueKind == JsonValueKind.String) { owner = org.GetString(); break; }
                 if (owner == null && geo.TryGetProperty("connection", out var connection) && connection.ValueKind == JsonValueKind.Object &&
                     connection.TryGetProperty("org", out var name)) owner = name.GetString();
+                string? Field(JsonElement obj, string key) => obj.ValueKind == JsonValueKind.Object &&
+                    obj.TryGetProperty(key, out var value) && value.ValueKind is JsonValueKind.Number or JsonValueKind.String ? value.ToString() : null;
+                var asn = Field(geo, "asn") ?? (geo.TryGetProperty("connection", out var conn) ? Field(conn, "asn") : null);
+                if (!string.IsNullOrEmpty(asn) && owner?.StartsWith("AS", StringComparison.OrdinalIgnoreCase) != true)
+                    owner = $"{(asn.StartsWith("AS", StringComparison.OrdinalIgnoreCase) ? asn : "AS" + asn)} {owner}".Trim();
+                location = string.Join(", ", new[] { Field(geo, "city"), Field(geo, "country_code") ?? Field(geo, "country") }
+                    .Where(s => !string.IsNullOrWhiteSpace(s)));
             }
             catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
             {
@@ -275,7 +316,7 @@ partial class Program
             }
             if (source == null) return null;
             return new(source.ToString(), owner, ClassifySource(source, owner,
-                Environment.GetEnvironmentVariable("W365_DIRECT_CIDRS"), Environment.GetEnvironmentVariable("W365_TUNNEL_CIDRS")));
+                Environment.GetEnvironmentVariable("W365_DIRECT_CIDRS"), Environment.GetEnvironmentVariable("W365_TUNNEL_CIDRS")), location);
         }
         path.Https = await Observe(null);
         if (_turnProbe is not { Source: { } source } probe || !InRange(probe.Relay, true)) return;

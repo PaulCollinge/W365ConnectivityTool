@@ -43,13 +43,16 @@ remains a warning. Client mode continues to warn on every egress-IP change.
 
 ## RDP routing evidence
 
-Scanner 1.15 reports gateway TCP 443 and TURN UDP 3478 separately on the client and host. Expand each result for the Windows routes, winning adapters and active components. Session Watch records the endpoint routes and, on clients, established IPv4 gateway sockets owned by recognised RDP processes.
+Scanner 1.16 reports gateway TCP 443 and TURN UDP 3478 separately on the client and host. Select **View technical evidence** for the tested address, response time, Windows routes, winning adapters and running components. Session Watch records endpoint routes and, on clients, established IPv4 gateway sockets and connections to recognised local agents. A client connection to a proxy is not proof of what that proxy forwarded.
 
 - **VPN adapter match** means a live socket's local address matched an adapter identified by name, description or PPP type. It does not prove where that adapter sends traffic.
 - **Confirmed proxy** means the proxy accepted the scanner's HTTP CONNECT request. The scanner also reports the user proxy/PAC decision, static WinHTTP settings and its own proxy selection separately. A service or Windows App can use different settings.
-- **Likely tunnelled**, **Likely bypassed** and **Mixed routes** describe scanner evidence, not a verified session path. **Unknown** or **Not tested** means there isn't enough evidence to decide. A TURN response describes the probe, not the live UDP session.
+- **Appears direct** requires a successful test and physical routing. TCP also requires direct scanner, user and static WinHTTP proxy decisions. UDP needs a known direct egress address or a recognised ISP with corroborating HTTPS evidence (same ISP address or a different VPN/SWG address). Running software alone does not prevent this assessment.
+- **Likely tunnelled** and **Mixed routes** describe scanner evidence, not a verified session path. **VPN route selected** reports the Windows route when the endpoint did not respond. **Conflicting evidence** flags disagreement or invalid egress settings. **Inconclusive** or **Not tested** means there isn't enough evidence to decide.
 
-Optionally set `W365_DIRECT_CIDRS` and `W365_TUNNEL_CIDRS` in the scanner's environment to known public egress prefixes (comma or semicolon separated, e.g. `203.0.113.0/25;203.0.113.128/25`, using your own addresses). Do not classify shared NAT addresses as direct. UDP needs a matching direct address and a physical route for a likely bypass. Invalid or conflicting ranges cannot establish bypass.
+Optionally set `W365_DIRECT_CIDRS` and `W365_TUNNEL_CIDRS` in the scanner's environment to known public egress prefixes (comma or semicolon separated, e.g. `203.0.113.0/25;203.0.113.128/25`, using your own addresses). Do not classify shared NAT addresses as direct. Invalid or conflicting ranges cannot establish UDP bypass.
+
+To compare scans, save a full JSON export, run another scan on the same machine, then select **Compare** and open the earlier export. Routing differences appear even when both tests passed. Browser STUN uses a different service and is shown only as context. A change in response time alone does not establish a change in routing.
 
 Zscaler and GlobalProtect can forward traffic using application rules or packet filters without changing the Windows route. To verify a session, compare its time, process and destination with the vendor's forwarding logs. Matching or different HTTPS and TURN addresses alone cannot confirm bypass.
 

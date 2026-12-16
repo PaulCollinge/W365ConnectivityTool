@@ -112,7 +112,7 @@ partial class Program
     {
         path.WinHttp = StaticWinHttp(target, path.Notes);
         var settings = InspectRdpClientProxyConfig();
-        path.Incomplete |= settings.Count > 0;
+        path.Incomplete |= settings.Any(s => !s.StartsWith("mstsc RDGClientTransport: Auto", StringComparison.Ordinal));
         path.Notes.AddRange(settings);
         var variables = new[] { "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY" }
             .Where(k => !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(k))).ToArray();
@@ -143,7 +143,7 @@ partial class Program
         if (selected.IsLoopback)
         {
             path.Notes.Add("Local proxy selected. Its upstream forwarding decision is not visible here.");
-            var owner = LocalListenerOwner(selected.Port, path.Notes);
+            var owner = LocalListenerOwner(selected.Port, TcpOwners(path.Notes), RunningNetworkProcesses());
             if (owner != null) path.Components.Add($"Local listener: {owner}");
         }
         if (selected.Scheme != "http")
@@ -216,31 +216,47 @@ partial class Program
         notes.Add("TCP table changed during sampling; no reliable snapshot.");
     }
 
-    static string? LocalListenerOwner(int port, List<string> notes)
+    static string? LocalListenerOwner(int port, IEnumerable<TcpOwner> sockets, Dictionary<int, string> processes)
     {
-        var processes = RunningNetworkProcesses();
-        var owners = TcpOwners(notes).Where(r => r.State == 2 && Port(r.LocalPort) == port &&
+        var owners = sockets.Where(r => r.State == 2 && Port(r.LocalPort) == port &&
             (r.LocalAddress == 0 || IPAddress.IsLoopback(new IPAddress(r.LocalAddress)))).Select(r => r.Pid).Distinct().ToArray();
         return owners.Length == 1 ? processes.GetValueOrDefault(owners[0]) : null;
     }
 
     static List<LiveGateway> ReadLiveGateways(Dictionary<int, string> processes, IEnumerable<NetworkInterface> adapters,
-        HashSet<string> vpn, List<string> notes)
+        HashSet<string> vpn, List<string> notes, PathEvidence? path = null)
     {
         var live = new List<LiveGateway>();
-        foreach (var row in TcpOwners(notes))
+        var sockets = TcpOwners(notes).ToArray();
+        var proxies = new[] { path?.Proxy, path?.SystemProxy, path?.WinHttp }
+            .Select(s => Uri.TryCreate(s, UriKind.Absolute, out var uri) ? uri : null).OfType<Uri>().ToArray();
+        foreach (var row in sockets)
         {
-            if (row.State != 5 || Port(row.RemotePort) != 443 ||
+            if (row.State != 5 ||
                 !processes.TryGetValue(row.Pid, out var process) ||
                 process is not ("msrdc" or "msrdcw" or "mstsc" or "WindowsApp")) continue;
             var remote = new IPAddress(row.RemoteAddress);
-            if (!InRange(remote, false)) continue;
+            var port = Port(row.RemotePort);
+            var loopback = IPAddress.IsLoopback(remote);
+            var listener = loopback ? LocalListenerOwner(port, sockets, processes) : null;
+            var configured = proxies.Any(p => p.Port == port && (p.Host == remote.ToString() || loopback && p.IsLoopback));
+            var kind = ClassifyClientPeer(remote, port, configured, listener);
+            if (kind == null) continue;
             var local = new IPAddress(row.LocalAddress);
             var matches = adapters.Where(n => n.GetIPProperties().UnicastAddresses.Any(a => a.Address.Equals(local))).ToArray();
             var adapter = matches.Length == 1 ? matches[0] : null;
-            live.Add(new(process, row.Pid, $"{local}:{Port(row.LocalPort)}", $"{remote}:443",
-                adapter?.Name ?? "Unknown", adapter != null && vpn.Contains(adapter.Id)));
+            live.Add(new(process, row.Pid, $"{local}:{Port(row.LocalPort)}", $"{remote}:{port}",
+                adapter?.Name ?? "Unknown", adapter != null && vpn.Contains(adapter.Id), kind, listener));
         }
         return live;
+    }
+
+    internal static string? ClassifyClientPeer(IPAddress remote, int port, bool configured, string? listener)
+    {
+        if (configured) return "Configured proxy";
+        if (port == 443 && InRange(remote, false)) return "Gateway";
+        if (IPAddress.IsLoopback(remote) && listener != null && _networkStackAgents.Any(a =>
+                a.proc.Equals(listener, StringComparison.OrdinalIgnoreCase))) return "Local agent";
+        return null;
     }
 }
