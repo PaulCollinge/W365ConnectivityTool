@@ -793,7 +793,7 @@ function runAnalysisEngine(results) {
 
     // ── 14. Transport protocol (Test 17b) ──
     const transport = r('17b');
-    if (transport) {
+    if (transport && transport.status !== 'Info') {
         const val = (transport.resultValue || '').toLowerCase();
         if (val.includes('tcp')) {
             findings.push(finding(SEV.WARNING, 'Session using TCP transport',
@@ -1315,7 +1315,7 @@ function computeQualityScore(results) {
 
     // Transport protocol (weight: 10 points)
     const transport = r('17b');
-    if (transport) {
+    if (transport && transport.status !== 'Info') {
         hasSessionData = true;
         const val = (transport.resultValue || '').toLowerCase();
         if (val.includes('tcp')) score -= 10;

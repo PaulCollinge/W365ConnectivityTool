@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -10,7 +11,12 @@ using System.Text.RegularExpressions;
 
 namespace W365LocalScanner;
 
-internal record WindowsPath(PathRoute? Gateway, PathRoute? Relay, List<LiveGateway> Live, List<string> Notes);
+internal record UdpBinding(int Pid, string Process, string Local);
+internal record WindowsPath(PathRoute? Gateway, PathRoute? Relay, List<LiveGateway> Live, List<string> Notes)
+{
+    public List<UdpBinding> UdpBindings { get; init; } = [];
+    public string? RunningAgents { get; init; }
+}
 
 partial class Program
 {
@@ -47,8 +53,16 @@ partial class Program
         {
             var adapters = ActiveInterfaces();
             var vpn = FindVpnAdapters().Select(n => n.Id).ToHashSet();
+            var processes = RunningNetworkProcesses();
+            var owners = SessionOwners(processes, notes);
             return new(EndpointRoute(gateway, adapters, vpn, notes), EndpointRoute(relay, adapters, vpn, notes),
-                _isCloudPcMode ? [] : ReadLiveGateways(RunningNetworkProcesses(), adapters.Values, vpn, notes), notes);
+                ReadLiveGateways(processes, adapters.Values, vpn, notes, _gatewayPath?.PathEvidence, owners), notes)
+            {
+                UdpBindings = ReadUdpBindings(owners, notes),
+                RunningAgents = string.Join(", ", _networkStackAgents
+                    .Where(a => processes.Values.Contains(a.proc, StringComparer.OrdinalIgnoreCase))
+                    .Select(a => a.label).Distinct().Order())
+            };
         }
         catch (NetworkInformationException ex) { return new(null, null, [], [ex.Message]); }
     }
@@ -270,32 +284,62 @@ partial class Program
         internal int Pid;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct UdpOwner
+    {
+        internal uint LocalAddress, LocalPort;
+        internal int Pid;
+    }
+
+    [DllImport("iphlpapi.dll")]
+    static extern uint GetExtendedUdpTable(IntPtr table, ref int size, bool sort, int family, int tableClass, uint reserved);
+
+    static List<UdpBinding> ReadUdpBindings(Dictionary<int, string> owners, List<string> notes)
+    {
+        if (owners.Count == 0) return [];
+        var bindings = new List<UdpBinding>();
+        foreach (var row in OwnerTable<UdpOwner>(GetExtendedUdpTable, 1, "UDP", notes))
+        {
+            if (!owners.TryGetValue(row.Pid, out var name)) continue;
+            var address = new IPAddress(row.LocalAddress);
+            if (IPAddress.IsLoopback(address)) continue;
+            bindings.Add(new(row.Pid, name, $"{address}:{Port(row.LocalPort)}"));
+        }
+        return bindings;
+    }
+
     static int Port(uint port) => (ushort)IPAddress.NetworkToHostOrder((short)port);
 
-    static IEnumerable<TcpOwner> TcpOwners(List<string> notes)
+    static IEnumerable<TcpOwner> TcpOwners(List<string> notes) =>
+        OwnerTable<TcpOwner>(GetExtendedTcpTable, 5, "TCP", notes);
+
+    delegate uint ReadTable(IntPtr table, ref int size, bool sort, int family, int tableClass, uint reserved);
+
+    static IEnumerable<T> OwnerTable<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors |
+        DynamicallyAccessedMemberTypes.NonPublicConstructors)] T>(ReadTable read, int tableClass, string protocol, List<string> notes) where T : unmanaged
     {
         int size = 0;
-        const int ipv4 = 2, allWithPid = 5;
+        const int ipv4 = 2;
         for (int attempt = 0; attempt < 3; attempt++)
         {
             var buffer = size == 0 ? IntPtr.Zero : Marshal.AllocHGlobal(size);
             try
             {
-                var error = GetExtendedTcpTable(buffer, ref size, false, ipv4, allWithPid, 0);
+                var error = read(buffer, ref size, false, ipv4, tableClass, 0);
                 if (error == 122) continue;
                 if (error != 0 || buffer == IntPtr.Zero)
                 {
-                    notes.Add($"TCP ownership unavailable ({error}).");
+                    notes.Add($"{protocol} ownership unavailable ({error}).");
                     yield break;
                 }
                 var count = Marshal.ReadInt32(buffer);
                 for (int i = 0; i < count; i++)
-                    yield return Marshal.PtrToStructure<TcpOwner>(buffer + 4 + i * Marshal.SizeOf<TcpOwner>());
+                    yield return Marshal.PtrToStructure<T>(buffer + 4 + i * Marshal.SizeOf<T>());
                 yield break;
             }
             finally { Marshal.FreeHGlobal(buffer); }
         }
-        notes.Add("TCP table changed during sampling; no reliable snapshot.");
+        notes.Add($"{protocol} table changed during sampling; no reliable snapshot.");
     }
 
     static string? LocalListenerOwner(int port, IEnumerable<TcpOwner> sockets, Dictionary<int, string> processes)
@@ -305,24 +349,74 @@ partial class Program
         return owners.Length == 1 ? processes.GetValueOrDefault(owners[0]) : null;
     }
 
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr OpenSCManager(string? machine, string? database, uint access);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr OpenService(IntPtr manager, string name, uint access);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool QueryServiceStatusEx(IntPtr service, int level, out ServiceStatus status, int length, out int needed);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ServiceStatus
+    {
+        internal int Type, State, Controls, Error, ServiceError, Checkpoint, WaitHint, Pid, Flags;
+    }
+
+    [DllImport("advapi32.dll")]
+    static extern bool CloseServiceHandle(IntPtr handle);
+
+    internal static int? TermServicePid(List<string> notes)
+    {
+        // Only request SC_MANAGER_CONNECT and SERVICE_QUERY_STATUS. Never match svchost by name.
+        var manager = OpenSCManager(null, null, 1);
+        var service = manager == IntPtr.Zero ? IntPtr.Zero : OpenService(manager, "TermService", 4);
+        try
+        {
+            if (service == IntPtr.Zero || !QueryServiceStatusEx(service, 0, out var status, Marshal.SizeOf<ServiceStatus>(), out _))
+                notes.Add($"Remote Desktop Services status unavailable ({Marshal.GetLastWin32Error()}).");
+            else if (status.State == 4 && status.Pid > 0) return status.Pid;
+            else notes.Add("Remote Desktop Services is not running.");
+            return null;
+        }
+        finally
+        {
+            if (service != IntPtr.Zero) CloseServiceHandle(service);
+            if (manager != IntPtr.Zero) CloseServiceHandle(manager);
+        }
+    }
+
+    static Dictionary<int, string> SessionOwners(Dictionary<int, string> processes, List<string> notes) =>
+        SelectSessionOwners(processes, _isCloudPcMode, _isCloudPcMode ? TermServicePid(notes) : null);
+
+    internal static Dictionary<int, string> SelectSessionOwners(Dictionary<int, string> processes, bool host, int? servicePid)
+    {
+        if (host)
+            return servicePid is int pid && pid > 0 ? new() { [pid] = "TermService" } : [];
+        return processes.Where(p => p.Value is "msrdc" or "msrdcw" or "mstsc" or "WindowsApp")
+            .ToDictionary(p => p.Key, p => p.Value);
+    }
+
     static List<LiveGateway> ReadLiveGateways(Dictionary<int, string> processes, IEnumerable<NetworkInterface> adapters,
-        HashSet<string> vpn, List<string> notes, PathEvidence? path = null)
+        HashSet<string> vpn, List<string> notes, PathEvidence? path = null, Dictionary<int, string>? owners = null)
     {
         var live = new List<LiveGateway>();
+        owners ??= SessionOwners(processes, notes);
+        if (owners.Count == 0) return live;
         var sockets = TcpOwners(notes).ToArray();
-        var proxies = new[] { path?.Proxy, path?.SystemProxy, path?.WinHttp }
+        var proxies = new[] { path?.Proxy, path?.SystemProxy, path?.WinHttp, path?.AutoProxy }
             .Select(s => Uri.TryCreate(s, UriKind.Absolute, out var uri) ? uri : null).OfType<Uri>().ToArray();
         foreach (var row in sockets)
         {
-            if (row.State != 5 ||
-                !processes.TryGetValue(row.Pid, out var process) ||
-                process is not ("msrdc" or "msrdcw" or "mstsc" or "WindowsApp")) continue;
+            if (row.State != 5 || !owners.TryGetValue(row.Pid, out var process)) continue;
             var remote = new IPAddress(row.RemoteAddress);
             var port = Port(row.RemotePort);
             var loopback = IPAddress.IsLoopback(remote);
             var listener = loopback ? LocalListenerOwner(port, sockets, processes) : null;
             var configured = proxies.Any(p => p.Port == port && (p.Host == remote.ToString() || loopback && p.IsLoopback));
             var kind = ClassifyClientPeer(remote, port, configured, listener);
+            if (_isCloudPcMode && kind != "Gateway") continue;
             if (kind == null) continue;
             var local = new IPAddress(row.LocalAddress);
             var matches = adapters.Where(n => n.GetIPProperties().UnicastAddresses.Any(a => a.Address.Equals(local))).ToArray();

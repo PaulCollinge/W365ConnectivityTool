@@ -113,7 +113,8 @@
         host.hidden = false;
         showTabs('watch');
 
-        const lastEl = samples.length ? (samples[samples.length - 1].elapsedSeconds || 0) : 0;
+        const lastEl = Math.max(samples.at(-1)?.elapsedSeconds || 0,
+            (Date.parse(output.endTimestamp) - Date.parse(output.timestamp)) / 1000 || 0);
         const reqDur = output.requestedDurationSeconds || 0;
 
         host.innerHTML = `
@@ -121,17 +122,15 @@
             <div class="watch-head">
               <div>
                 <h2><span class="watch-ico">◷</span> Session Watch</h2>
-                <p class="watch-sub">Continuous capture of the transport-sensitive probes over time — surfacing the
-                  <b>intermittent</b> faults a single scan can't: VPN route flapping, gateway re-steering, jitter
-                  bursts, DNS drift and egress changes.</p>
+                <p class="watch-sub">Compare Windows session events with changes to VPN adapters, routes and scanner probes.</p>
               </div>
             </div>
 
             <div class="watch-panel">
               <div class="watch-meta">
                 <div class="wm"><span class="k">Machine</span><span class="v" id="w-machine"></span></div>
-                <div class="wm"><span class="k">Gateway</span><span class="v" id="w-gateway"></span></div>
-                <div class="wm"><span class="k">TURN relay</span><span class="v" id="w-stun"></span></div>
+                <div class="wm"><span class="k">Gateway probe</span><span class="v" id="w-gateway"></span></div>
+                <div class="wm"><span class="k">TURN probe</span><span class="v" id="w-stun"></span></div>
                 <div class="wm"><span class="k">Captured</span><span class="v" id="w-when"></span></div>
               </div>
               <div class="watch-status">
@@ -145,8 +144,10 @@
 
             <div class="watch-verdict" id="w-verdict"></div>
 
+            <div class="watch-panel" id="w-session" hidden></div>
+
             <div class="watch-panel">
-              <h3 class="watch-sec">Timeline</h3>
+              <h3 class="watch-sec">Scanner probe timeline</h3>
               <div id="w-tracks"></div>
               <div class="watch-legend">
                 <span><i style="background:var(--accent)"></i> metric</span>
@@ -183,6 +184,7 @@
         setVal('w-routes', String(rc), rc ? 'var(--red)' : 'var(--text-primary)');
 
         renderVerdict(output);
+        renderSession(output, samples);
         renderTracks(samples, events);
         renderFindings(events, samples);
         if (typeof applyAutomaticTextDirection === 'function') {
@@ -190,6 +192,84 @@
         }
 
         _rendered = true;
+    }
+
+    function renderSession(output, samples) {
+        const panel = document.getElementById('w-session');
+        if (!panel || !Array.isArray(output.sessionSignals)) return;
+        const sockets = samples.flatMap(s => s.windowsPath?.live || []).filter(s => s.kind === 'Gateway');
+        const endpoints = new Set(sockets.map(s => s.remote));
+        const vpn = sockets.some(s => s.vpn);
+        const signals = output.sessionSignals;
+        const latest = signals.at(-1);
+        const side = output.scanMode === 'cloudpc' ? 'Host' : 'Client';
+        panel.hidden = false;
+        panel.innerHTML = `
+            <h3 class="watch-sec">${side} session observations</h3>
+            <p><b>Gateway TCP:</b> ${endpoints.size ? `${endpoints.size} distinct Gateway endpoint(s) observed. ${vpn ? 'A socket matched a VPN adapter. Check TCP 443 exclusions.' : 'No VPN adapter match recorded. This does not confirm bypass.'}` : 'No Gateway socket captured. Setup may have finished before sampling.'}</p>
+            <p><b>Latest Windows event:</b> ${latest ? `${escapeHtml(latest.message)} ${escapeHtml(formatWhen(latest.timestamp))}` : 'None recorded during capture.'}</p>
+            ${output.coverageNotes?.length ? '<p>Some observations were unavailable or limited. See details below.</p>' : ''}
+            <p>${signals.length} Windows event(s). These observations can include other sessions. A UDP request or local socket does not confirm TURN selection.</p>
+            <details><summary>Observed endpoints and log availability</summary><div id="w-observations"></div></details>
+            <details><summary>Compare vendor flow records (optional)</summary>
+              <p>Use normalised JSON from this device, not a full log bundle. Matching is local. Records are not added to the saved timeline.</p>
+              <label>Vendor flows (.json) <input type="file" id="w-flow-file" accept=".json"></label>
+              <pre id="w-flow-results" role="status"></pre>
+            </details>`;
+        const lines = [...new Set(sockets.map(s => `${s.process} PID ${s.pid}: ${s.local} → ${s.remote} on ${s.adapter}${s.vpn ? ' (VPN)' : ''}`))];
+        const agents = samples.find(s => s.windowsPath?.runningAgents != null)?.windowsPath.runningAgents;
+        if (agents) lines.push(`Initially running (not proof of use): ${agents}`);
+        text('w-observations', [...lines, ...(output.coverageNotes || [])].join('\n') || 'No endpoint or collection errors reported.');
+        document.getElementById('w-flow-file').addEventListener('change', async event => {
+            const input = event.target;
+            const file = input.files[0];
+            if (!file) return;
+            input.disabled = true;
+            const result = panel.querySelector('#w-flow-results');
+            try {
+                if (file.size > 2 * 1024 * 1024) throw new Error('Choose a JSON file smaller than 2 MB.');
+                result.textContent = compareVendorFlows(output, JSON.parse(await file.text()));
+            } catch (error) {
+                result.textContent = `Cannot compare flows: ${error.message}`;
+            } finally {
+                input.disabled = false;
+                input.value = '';
+            }
+        });
+    }
+
+    function compareVendorFlows(output, data) {
+        if (!data || !output.machineName || data.machineName !== output.machineName ||
+            !Array.isArray(data.flows) || !data.flows.length || data.flows.length > 5000)
+            throw new Error('Expected this machineName and 1–5000 flows.');
+        const matches = new Map();
+        let unmatched = 0;
+        for (const flow of data.flows) {
+            const time = Date.parse(flow?.timestamp);
+            if (!Number.isFinite(time) || !/(Z|[+-]\d\d:\d\d)$/.test(flow.timestamp) ||
+                !['GSA', 'Zscaler', 'GlobalProtect'].includes(flow.product) ||
+                !['Tunnel', 'Bypass', 'Block'].includes(flow.action) ||
+                !['TCP', 'UDP'].includes(flow.protocol) || !Number.isInteger(flow.pid) || flow.pid <= 0 ||
+                typeof flow.local !== 'string' || typeof flow.remote !== 'string')
+                throw new Error('Each flow needs timestamp with zone, product, action, protocol, PID and local/remote IP:port.');
+            const udp = flow.protocol === 'UDP';
+            const relay = /^51\.5\.(\d{1,3})\.(\d{1,3}):3478$/.exec(flow.remote);
+            const eligible = !udp || (relay && +relay[1] < 256 && +relay[2] < 256 && !flow.local.startsWith('0.0.0.0:'));
+            const found = eligible && time >= Date.parse(output.timestamp) && time <= Date.parse(output.endTimestamp)
+                && output.samples.some(s => {
+                    if (!(Math.abs(Date.parse(s.timestamp) - time) <= 3000)) return false;
+                    const rows = udp ? s.windowsPath?.udpBindings : s.windowsPath?.live;
+                    return rows?.some(r => r.pid === flow.pid && r.local === flow.local &&
+                        (udp || (r.kind === 'Gateway' && r.remote === flow.remote)));
+                });
+            if (!found) { unmatched++; continue; }
+            const key = `${flow.product} · ${flow.timestamp} · ${flow.protocol} ${flow.local} → ${flow.remote}`;
+            if (!matches.has(key)) matches.set(key, new Set());
+            matches.get(key).add(flow.action);
+        }
+        const lines = Array.from(matches, ([key, actions]) => `${key}: ${actions.size === 1 ? [...actions][0] : 'Conflicting actions'}`);
+        return [`${matches.size} potential match(es); ${unmatched} unmatched. Vendor actions are not session verdicts.`,
+            'UDP matches use the local binding only. The vendor supplied the remote address.', ...lines].join('\n');
     }
 
     function renderVerdict(output) {
@@ -390,7 +470,7 @@
         const contexts  = events.filter(e => e.kind !== 'anomaly');
         if (!events.length) {
             if (countEl) countEl.style.display = 'none';
-            wrap.innerHTML = '<div class="watch-empty">No anomalies or context changes were recorded during the capture — the connection stayed stable throughout.</div>';
+            wrap.innerHTML = '<div class="watch-empty">No probe anomalies or context changes were recorded during the capture.</div>';
             return;
         }
 
@@ -484,7 +564,8 @@
             route: 'W365 route change', gatewayRtt: 'Gateway RTT', jitter: 'UDP jitter',
             loss: 'UDP packet loss', dns: 'DNS resolution', egress: 'Egress IP',
             vpnAdapter: 'VPN/tunnel adapter', defaultGateway: 'Default gateway',
-            dnsServer: 'DNS servers', adapters: 'Active adapters'
+            dnsServer: 'DNS servers', adapters: 'Active adapters', sockets: 'TCP sockets and probe routes',
+            session: 'Windows session event', agents: 'Network software'
         };
         return map[track] || (track || 'Event');
     }

@@ -3629,6 +3629,11 @@ html.watch-mode #watch-view { display: block; }
     box-shadow: var(--shadow-card); padding: 18px 20px; margin-bottom: 18px;
 }
 .watch-sec { color: var(--text-primary); font-size: 1.05rem; margin: 0 0 14px; font-weight: 620; }
+#w-session { font-size: .9rem; line-height: 1.5; overflow-wrap: anywhere; }
+#w-session p, #w-session details { margin: 8px 0; }
+#w-session summary { cursor: pointer; color: var(--accent); }
+#w-session input { max-width: 100%; }
+#w-observations, #w-flow-results { white-space: pre-wrap; font-family: var(--mono); font-size: .8rem; max-height: 16rem; overflow: auto; }
 
 .watch-meta { display: flex; gap: 22px; flex-wrap: wrap; margin-bottom: 14px; }
 .watch-meta .wm { display: flex; flex-direction: column; gap: 3px; }

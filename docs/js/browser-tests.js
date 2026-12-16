@@ -219,8 +219,8 @@ const ALL_TESTS = [
         category: 'cloud', source: 'local'
     },
     {
-        id: '17b', name: 'Direct Stream Transport Protocol',
-        description: 'Identifies TCP vs UDP transport from Direct Stream event logs and RemoteFX counters',
+        id: '17b', name: 'Recent Direct Stream activity',
+        description: 'Recent client transport and connection events, not necessarily the active session',
         category: 'cloud', source: 'local'
     },
     {
@@ -339,6 +339,11 @@ const ALL_TESTS = [
     {
         id: 'C-TCP-09', name: 'CPC Gateway Used',
         description: 'Identifies the actual Direct Stream Gateway endpoint used by the Cloud PC',
+        category: 'cloudpc', source: 'cloudpc'
+    },
+    {
+        id: 'C-NET-03', name: 'Host session observations',
+        description: 'Recent transport and connection events. Host observations can span multiple sessions.',
         category: 'cloudpc', source: 'cloudpc'
     },
     {

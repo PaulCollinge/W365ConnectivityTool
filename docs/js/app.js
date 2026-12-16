@@ -2889,7 +2889,7 @@ function pathFields(p) {
         'Exit network': p.egressContext,
         'HTTPS egress': egress(p.https),
         'TURN egress': egress(p.turn),
-        'Live client connections': (p.live || []).map(s => `${s.kind || 'Gateway'}: ${s.remote} via ${s.adapter}`).sort().join(', '),
+        'Observed TCP connections': (p.live || []).map(s => `${s.kind || 'Gateway'}: ${s.remote} via ${s.adapter}`).sort().join(', '),
         'Network software': (p.components || []).slice().sort().join(', ')
     };
 }
@@ -3237,7 +3237,7 @@ function extractKeyMetrics(results) {
 
     // Transport
     const transport = r('17b');
-    if (transport) metrics.transport = transport.resultValue || '';
+    if (transport && transport.status !== 'Info') metrics.transport = transport.resultValue || '';
 
     // Pass/fail counts
     metrics.passed = results.filter(r => r.status === 'Passed').length;
@@ -3798,7 +3798,9 @@ async function updateKeyFindings(results) {
                 break;
             case 'VPN adapter match':
                 title = 'A live connection matches a VPN adapter';
-                reason = 'The remote desktop client used an address assigned to a VPN adapter. Check the VPN rules for the gateway.';
+                reason = side === 'Host'
+                    ? 'A Remote Desktop Services Gateway socket used a VPN adapter on the host. It may belong to another session.'
+                    : 'The remote desktop client used an address assigned to a VPN adapter. Check the VPN rules for the gateway.';
                 break;
             case 'Likely tunnelled':
                 title = 'A VPN or secure gateway may be handling this traffic';
@@ -3829,8 +3831,12 @@ async function updateKeyFindings(results) {
             `${side} · ${row.connection} connection`, esc(title),
             `<span class="kf-routing-reason">${esc(reason)}</span>${technical}`);
     }
-    if (routingRows.length && r('17b')?.resultValue && !['NotRun', 'Skipped', 'Pending'].includes(r('17b').status)) {
-        add('kf-path', 'Recent Direct Stream transport', esc(r('17b').resultValue), 'Recent events can include other sessions. Transport type alone does not establish VPN bypass.');
+    for (const id of ['17b', 'C-NET-03']) {
+        const observation = r(id);
+        if (observation?.resultValue && !['NotRun', 'Skipped', 'Pending'].includes(observation.status)) {
+            add('kf-path', `${id === '17b' ? 'Device' : 'Host'} · Recent session activity`, esc(observation.resultValue),
+                'Device-wide history can include other sessions. Confirm the active transport in Windows App. Transport does not establish bypass.');
+        }
     }
     // ── 8. TLS Inspection ──
     for (const id of ['L-TCP-06', 'C-TCP-06']) {

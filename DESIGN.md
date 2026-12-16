@@ -200,6 +200,7 @@ these:
   does not establish the Windows App policy. Never promote a physical route,
   the browser ISP or an unknown result to verified session bypass.
 - **Match evidence to the tested service.** Gateway certificate and Windows DNS observations must match the Gateway hostname, not the discovery or fallback host. An unfamiliar chain or steering indicator can prevent a direct verdict, never establish forwarding on its own. `L-UDP-06` retains its legacy ID but tests only TLS over TCP 443. Keep it out of UDP path conclusions. Keep unassessed IPv6 and unrecognised virtual interfaces inconclusive.
+- **Separate session activity from probe results.** Use provider-specific event IDs and structured transport values, not translated descriptions. A relay request is not a selection. Host sockets require the running TermService PID, not just `svchost`. Neither those sockets nor device-wide events identify a particular user. Show missing log coverage and nearby network changes as context, not as a probe failure or proof of causation. Vendor comparisons are local and never override the scanner verdict.
 - **Findings labelled with a specific technical cause must be deterministic
   about that cause; otherwise rename the finding to what it actually
   detects.** Example: "different HTTP and STUN egress IPs in the same

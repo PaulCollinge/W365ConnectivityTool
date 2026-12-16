@@ -34,7 +34,28 @@ The dashboard is at [**paulcollinge.github.io/W365ConnectivityTool**](https://pa
 | `--no-browser` (`--headless`) | Run all tests and write the JSON, but do **not** open the browser. For unattended / agent (RDAgent) use on Cloud PC / Session Host. |
 | `--cloudpc` / `--avd` | Force host mode when Azure IMDS auto-detection is blocked. |
 | `--watch [5m\|300s\|until-stopped]` | Continuous Session Watch monitoring after the one-shot snapshot (opt-in). |
-| `--interval [Ns]` | Sampling interval for `--watch` (default 3s, clamped 2–60s). |
+| `--watch-only [5m\|300s\|until-stopped]` | Start Session Watch without a full scan. No snapshot or configured proxy comparison is available. |
+| `--interval [Ns]` | Wait between samples for either Watch mode (default 3s, clamped 2–60s). Probe time adds to this delay. |
+
+### Capturing sign-in or a reconnect
+
+Run `W365LocalScanner.exe --watch-only 5m` before connecting. For a host, start `W365LocalScanner.exe --avd --watch-only 5m --no-browser` (or use `--cloudpc`) before sign-in, for example via a scheduled task. Wait for sampling to start. Open each `W365WatchTimeline.json` separately. The device and host can use different routes.
+
+Watch compares Windows events with the nearest observed route, VPN adapter or network software change within 15 seconds. Timing does not prove cause. The scanner probe verdict is separate. The one-shot host scan and client Live Connection Diagnostics show up to 15 recent events from the last 24 hours. Check Windows App for the active transport.
+
+Gateway sockets are established IPv4 TCP connections from recognised client processes or the process hosting Remote Desktop Services. They can belong to other sessions. A connection may disappear after setup. UDP bindings have **no remote peer**. Neither a request to a TURN address nor a successful UDP event proves a relay was selected. Missing logs, short-lived connections and transparent forwarding can leave the result unknown.
+
+### Optional vendor comparison
+
+In Session Watch, choose **Compare vendor flow records**. Use a JSON file in this format, not a raw vendor export. Only include actions explicitly reported by the product. Example with fictional data:
+
+```json
+{"machineName":"CLIENT01","flows":[{"timestamp":"2026-01-01T12:00:00Z","product":"GlobalProtect","action":"Tunnel","protocol":"TCP","pid":1234,"local":"10.0.0.2:50000","remote":"40.64.144.1:443"}]}
+```
+
+Use `GSA`, `Zscaler` or `GlobalProtect`, and `Tunnel`, `Bypass` or `Block`. The comparison requires the same machine name, a timestamp with time zone during capture and within three seconds of a sample, PID and local IPv4 address and port. TCP also requires the same Gateway peer. For UDP the vendor must report a destination in `51.5.0.0/16` on port 3478; wildcard bindings are excluded. These are possible matches, not proof of the session's route. No match is inconclusive. The dashboard reads up to 5,000 records (2 MB) locally and does not save them in the timeline.
+
+Review timelines before sharing. They include IP addresses, ports, process IDs, network software, adapter names and event times. Session event summaries omit user names and raw event descriptions.
 
 Session Watch treats outbound SNAT addresses on Cloud PCs and AVD session hosts
 as a learned pool: normal rotation within that pool is informational, while an

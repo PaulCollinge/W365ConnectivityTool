@@ -29,6 +29,37 @@ function section(source, startMarker, endMarker) {
     return source.slice(start, end);
 }
 
+async function loadWatchComparison() {
+    const source = await readFile(new URL('../docs/js/watch.js', import.meta.url), 'utf8');
+    return vm.runInNewContext(`(${section(source, 'function compareVendorFlows', 'function renderVerdict')})`);
+}
+
+test('Watch requires same machine, time, PID and Gateway tuple for a potential vendor match', async () => {
+    const compare = await loadWatchComparison();
+    const timestamp = '2026-01-01T12:00:00Z';
+    const flow = { timestamp, product: 'GlobalProtect', action: 'Tunnel', protocol: 'TCP', pid: 5, local: '10.0.0.1:1234', remote: '40.64.144.1:443' };
+    const output = { machineName: 'test', timestamp, endTimestamp: '2026-01-01T12:01:00Z',
+        samples: [{ timestamp, windowsPath: { live: [{ ...flow, kind: 'Gateway' }] } }] };
+    assert.throws(() => compare(output, { machineName: 'other', flows: [flow] }), /machineName/);
+    const flows = [flow, { ...flow, action: 'Bypass' }, { ...flow, pid: 4 }, { ...flow, remote: '40.64.144.2:443' },
+        { ...flow, local: '10.0.0.1:1235' }, { ...flow, timestamp: '2026-01-01T12:00:04Z' }];
+    const result = compare(output, { machineName: 'test', flows });
+    assert.match(result, /1 potential match.*4 unmatched/);
+    assert.match(result, /Conflicting actions/);
+});
+
+test('Watch UDP comparison requires a concrete binding and relay range, never a selected TURN claim', async () => {
+    const compare = await loadWatchComparison();
+    const timestamp = '2026-01-01T12:00:00Z';
+    const flow = { timestamp, product: 'Zscaler', action: 'Bypass', protocol: 'UDP', pid: 5, local: '10.0.0.1:1234', remote: '51.5.0.1:3478' };
+    const wildcard = { ...flow, local: '0.0.0.0:1234' };
+    const output = { machineName: 'test', timestamp, endTimestamp: timestamp,
+        samples: [{ timestamp, windowsPath: { udpBindings: [flow, wildcard] } }] };
+    const result = compare(output, { machineName: 'test', flows: [flow, wildcard, { ...flow, remote: '51.6.0.1:3478' }] });
+    assert.match(result, /1 potential match.*2 unmatched/);
+    assert.match(result, /local binding only/);
+});
+
 async function loadProductionHelpers(url) {
     const source = await readFile(url, 'utf8');
     const decoderCode = section(

@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 using System.Diagnostics;
-using System.Diagnostics.Eventing.Reader;
 using System.IO.Compression;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -313,12 +312,14 @@ partial class Program
         // ── Session Watch flags (strictly opt-in) ──
         //   --watch [5m|300s|until-stopped]   bare --watch defaults to 5 minutes
         //   --interval [Ns]                   default 3s, clamped 2–60s
-        // No flag = today's run-once behaviour, byte-for-byte unchanged.
+        bool watchOnly = false;
         for (int i = 0; i < args.Length; i++)
         {
             var a = args[i];
-            if (a.Equals("--watch", StringComparison.OrdinalIgnoreCase) || a.StartsWith("--watch=", StringComparison.OrdinalIgnoreCase))
+            if (a.Equals("--watch-only", StringComparison.OrdinalIgnoreCase) || a.StartsWith("--watch-only=", StringComparison.OrdinalIgnoreCase)
+                || a.Equals("--watch", StringComparison.OrdinalIgnoreCase) || a.StartsWith("--watch=", StringComparison.OrdinalIgnoreCase))
             {
+                watchOnly |= a.StartsWith("--watch-only", StringComparison.OrdinalIgnoreCase);
                 _watchEnabled = true;
                 string? val = a.Contains('=')
                     ? a.Split('=', 2)[1]
@@ -608,6 +609,12 @@ partial class Program
             Console.ResetColor();
         }
         Console.WriteLine();
+
+        if (watchOnly)
+        {
+            await RunWatchMode();
+            return 0;
+        }
 
         // Determine whether to run Live Connection Diagnostics (cloud tests).
         // These take ~60s each to sample performance data.
@@ -1146,9 +1153,9 @@ partial class Program
         }
 
         // Transport protocol
-        var transportResult = results.FirstOrDefault(r => r.Id == "17b");
+        var transportResult = results.FirstOrDefault(r => r.Id is "17b" or "C-NET-03");
         if (transportResult != null && !string.IsNullOrEmpty(transportResult.ResultValue))
-            Console.WriteLine($"  Transport:         {transportResult.ResultValue}");
+            Console.WriteLine($"  Session history:   {transportResult.ResultValue}");
 
         // Session latency
         var latencyResult = results.FirstOrDefault(r => r.Id == "18");
@@ -1522,7 +1529,7 @@ partial class Program
 
             // ── Live Connection Diagnostics ──
             new("17", "Active Direct Stream Session Detection", "Detects remote session or Direct Stream clients", "cloud", RunActiveSession),
-            new("17b", "Direct Stream Transport Protocol", "TCP vs UDP from event logs", "cloud", RunTransportProtocol),
+            new("17b", "Recent Direct Stream activity", "Recent client transport and connection events", "cloud", RunTransportProtocol),
             new("17c", "UDP Shortpath Readiness", "STUN test to TURN relay", "cloud", RunUdpReadiness),
             new("18", "Session Round-Trip Latency", "Measures RTT to Cloud PC", "cloud", RunSessionLatency),
             new("19", "Session Frame Rate & Bandwidth", "RemoteFX Graphics counters", "cloud", RunFrameRate),
@@ -1563,6 +1570,7 @@ partial class Program
             new("C-TCP-07", "Proxy / VPN / SWG (Cloud PC)", "Detects proxy, VPN, SWG on Cloud PC", "cloudpc-tcp", RunCpcProxyVpnDetection),
             new("C-TCP-08", "DNS Hijacking (Cloud PC)", "Verifies gateway DNS resolves to Microsoft IPs from Cloud PC", "cloudpc-tcp", RunCpcDnsHijackingCheck),
             new("C-TCP-09", "Gateway Used (Cloud PC)", "Shows gateway endpoint reached from Cloud PC", "cloudpc-tcp", RunCpcGatewayUsed),
+            new("C-NET-03", "Host session observations", "Recent transport and connection events on this host", "cloudpc-tcp", RunTransportProtocol),
 
             // ── Cloud PC → TURN Relay ──
             new("C-UDP-03", "TURN Relay (Cloud PC)", "Tests UDP to TURN relay from Cloud PC", "cloudpc-udp", RunCpcTurnRelay),
@@ -6533,234 +6541,40 @@ partial class Program
         return Task.FromResult(result);
     }
 
-    // ── Test 17b: RDP Transport Protocol ──
     static Task<TestResult> RunTransportProtocol()
     {
-        var result = new TestResult { Id = "17b", Name = "Direct Stream Transport Protocol", Category = "cloud" };
+        var result = new TestResult
+        {
+            Id = _isCloudPcMode ? "C-NET-03" : "17b",
+            Category = _isCloudPcMode ? "cloudpc-tcp" : "cloud",
+            Name = "Recent Direct Stream activity", Status = "Info"
+        };
+        var now = DateTime.UtcNow;
+        var notes = new List<string>();
+        var signals = SessionEvidence.Read(_isCloudPcMode, now.AddHours(-24), now, notes);
+        var sb = new StringBuilder("Last 24 hours, device-wide. Events can include other sessions. Check the active transport in Windows App.\n");
+        foreach (var signal in signals.TakeLast(15))
+            sb.AppendLine($"{signal.Timestamp:yyyy-MM-dd HH:mm:ss} UTC [{signal.Source} {signal.EventId}] {signal.Message}");
+        foreach (var note in notes) sb.AppendLine(note);
+        if (_gatewayPath?.PathEvidence is { } snapshot)
+            foreach (var socket in snapshot.Live)
+                sb.AppendLine($"Observed {socket.Kind} TCP: {socket.Process} PID {socket.Pid}, {socket.Local} -> {socket.Remote} ({socket.Adapter})");
+        result.ResultValue = signals.Count == 0 && notes.Count > 0
+            ? "No session events found; log coverage incomplete" : SessionEvidence.Summary(signals);
         try
         {
-            var sb = new StringBuilder();
-            bool udpConnected = false, udpFailed = false, shortpathConnected = false, hasConnection = false;
-            string protocol = "";
-            string shortpathType = "";
-            string shortpathEndpoint = ""; // IP:port of the Shortpath peer
-
-            // 1. Try RdpCoreTS (inside remote session)
-            try
+            if (IsRemoteSession() && PerfCategoryExists("RemoteFX Network"))
             {
-                const string logName = "Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational";
-                var query = new EventLogQuery(logName, PathType.LogName,
-                    "*[System[(EventID=131 or EventID=135 or EventID=137 or EventID=138 or EventID=140 or EventID=141 or EventID=142 or EventID=143) and TimeCreated[timediff(@SystemTime) <= 86400000]]]");
-                query.ReverseDirection = true;
-                using var reader = new EventLogReader(query);
-                EventRecord? record;
-                int count = 0;
-                sb.AppendLine("RdpCoreTS Events (last 24h):");
-                while ((record = reader.ReadEvent()) != null && count < 20)
-                {
-                    using (record)
-                    {
-                        count++;
-                        int eid = record.Id;
-                        string msg = "";
-                        try { msg = record.FormatDescription() ?? ""; } catch { }
-                        string label = eid switch
-                        {
-                            131 => "Connection Accepted",
-                            135 => "Shortpath Connection Closing",
-                            137 => "Shortpath Connecting",
-                            138 => "Shortpath Connected",
-                            140 => "Transport Negotiated",
-                            141 => "UDP Connected",
-                            142 => "UDP Failed (TCP Fallback)",
-                            143 => "Direct Stream Shortpath Connected",
-                            _ => $"Event {eid}"
-                        };
-                        sb.AppendLine($"  [{record.TimeCreated:HH:mm:ss}] {label}");
-                        if (msg.Length is > 0 and < 300)
-                            sb.AppendLine($"    {msg}");
-                        if (eid == 131) hasConnection = true;
-                        if (eid is 138 or 143)
-                        {
-                            shortpathConnected = true;
-                            protocol = "UDP (Direct Stream Shortpath)";
-                            // Event 138/143 message often contains the transport endpoint IP:port
-                            // e.g. "Shortpath connected to 10.0.0.5:3390" or "...to 51.5.x.x:3478"
-                            // Extract IP to classify managed vs public
-                            var ipMatch = Regex.Match(msg, @"(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}):(\d+)");
-                            if (ipMatch.Success)
-                            {
-                                var spIp = ipMatch.Groups[1].Value;
-                                var spPort = int.Parse(ipMatch.Groups[2].Value);
-                                shortpathEndpoint = $"{spIp}:{spPort}";
-                                if (IsPrivateIp(spIp))
-                                {
-                                    shortpathType = $"Private endpoint, port {spPort}";
-                                    protocol = $"UDP Shortpath — {shortpathType}";
-                                }
-                                else
-                                {
-                                    shortpathType = spPort == 3478 && IPAddress.TryParse(spIp, out var peer) && InRange(peer, true)
-                                        ? "Public (TURN relay)" : $"Public endpoint, port {spPort}";
-                                    protocol = $"UDP Shortpath — {shortpathType}";
-                                }
-                            }
-                        }
-                        if (eid == 141) { udpConnected = true; protocol = "UDP (Direct Stream Shortpath)"; }
-                        if (eid == 142) { udpFailed = true; protocol = "TCP (Reverse Connect)"; }
-                        if (eid is 131 or 135 or 138 or 141 or 142 or 143) break;
-                    }
-                }
-                if (count == 0) sb.AppendLine("  (no events)");
+                var instances = PerfCategory("RemoteFX Network").GetInstanceNames();
+                if (instances.Length == 1 && TryReadPerfCounter("RemoteFX Network", "Current UDP Bandwidth", instances[0]) > 0)
+                    sb.AppendLine("RemoteFX reports UDP bandwidth. This does not identify a TURN relay.");
             }
-            catch { sb.AppendLine("RdpCoreTS log: not available (expected on client machines)"); }
-
-            sb.AppendLine();
-
-            // 2. Try TerminalServices-RDPClient (client machine)
-            try
-            {
-                const string logName = "Microsoft-Windows-TerminalServices-RDPClient/Operational";
-                var query = new EventLogQuery(logName, PathType.LogName,
-                    "*[System[TimeCreated[timediff(@SystemTime) <= 86400000]]]");
-                query.ReverseDirection = true;
-                using var reader = new EventLogReader(query);
-                EventRecord? record;
-                int count = 0;
-                sb.AppendLine("Direct Stream Client Events (last 24h):");
-                while ((record = reader.ReadEvent()) != null && count < 200)
-                {
-                    using (record)
-                    {
-                        int eid = record.Id;
-                        if (eid is 1024 or 1025 or 1026 or 1027 or 1029 or 1102 or 1103 or 1105)
-                        {
-                            count++;
-                            string msg = "";
-                            try { msg = record.FormatDescription() ?? ""; } catch { }
-                            string label = eid switch
-                            {
-                                1024 => "Connection Started",
-                                1025 => "Connection Ended",
-                                1026 => "Disconnected",
-                                1027 => "Transport Connected",
-                                1029 => "Base Transport Type",
-                                1102 => "Multi-transport Initiated",
-                                1103 => "Multi-transport Established",
-                                1105 => "Multi-transport Info",
-                                _ => $"Event {eid}"
-                            };
-                            if (count <= 15) sb.AppendLine($"  [{record.TimeCreated:HH:mm:ss}] {label}");
-                            if (count <= 15 && msg.Length is > 0 and < 200)
-                                sb.AppendLine($"    {msg}");
-                            if (eid is 1024 or 1026) break;
-                            hasConnection = true;
-                            if (eid == 1103)
-                            {
-                                udpConnected = true;
-                                protocol = "UDP (Direct Stream Shortpath)";
-                                break;
-                            }
-                            if ((msg.Contains("UDP", StringComparison.OrdinalIgnoreCase) ||
-                                 msg.Contains("Shortpath", StringComparison.OrdinalIgnoreCase)) &&
-                                (msg.Contains("fail", StringComparison.OrdinalIgnoreCase) ||
-                                 msg.Contains("Fehler", StringComparison.OrdinalIgnoreCase)))
-                            {
-                                udpFailed = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (count == 0) sb.AppendLine("  (no events)");
-            }
-            catch { sb.AppendLine("Direct Stream Client log: not available"); }
-
-            // Local UDP listeners and TCP connections cannot establish the remote UDP peer.
-            if (_gatewayPath?.PathEvidence is { } snapshot)
-                foreach (var socket in snapshot.Live)
-                    sb.AppendLine($"Observed {socket.Kind} TCP: {socket.Process} PID {socket.Pid}, {socket.Local} -> {socket.Remote} ({socket.Adapter})");
-
-            // 4. Check RemoteFX UDP bandwidth if inside remote session
-            if (IsRemoteSession())
-            {
-                try
-                {
-                    if (PerfCategoryExists("RemoteFX Network"))
-                    {
-                        var cat = PerfCategory("RemoteFX Network");
-                        var instances = cat.GetInstanceNames();
-                        if (instances.Length > 0)
-                        {
-                            var bw = TryReadPerfCounter("RemoteFX Network", "Current UDP Bandwidth", instances[0]);
-                            if (bw != null && bw > 0) { udpConnected = true; sb.AppendLine($"\nRemoteFX UDP Bandwidth: {bw:F0} KB/s (active)"); }
-                        }
-                    }
-                }
-                catch { }
-            }
-
-            sb.AppendLine();
-
-            // Determine result from event logs / counters / active connections
-            if (udpConnected || shortpathConnected)
-            {
-                result.Status = "Passed";
-                if (!string.IsNullOrEmpty(shortpathType))
-                {
-                    result.ResultValue = $"UDP Shortpath — {shortpathType} ⚡";
-                    sb.AppendLine("\nUDP transport observed in recent Direct Stream activity.");
-                    sb.AppendLine($"  Type: {shortpathType}");
-                    if (!string.IsNullOrEmpty(shortpathEndpoint))
-                        sb.AppendLine($"  Endpoint: {shortpathEndpoint}");
-                }
-                else
-                {
-                    result.ResultValue = "UDP (Direct Stream Shortpath) ⚡";
-                    sb.AppendLine("\nUDP transport observed in recent Direct Stream activity.");
-                }
-            }
-            else if (udpFailed)
-            {
-                result.Status = "Warning";
-                result.ResultValue = "UDP failure recorded (possible TCP fallback)";
-                sb.AppendLine("⚠ A recent UDP attempt failed. Check the current transport in Windows App.");
-                sb.AppendLine();
-                sb.AppendLine("W365 supports three Direct Stream connectivity methods:");
-                sb.AppendLine("  1. TCP Reverse Connect (443) — always used initially");
-                sb.AppendLine("  2. Relayed UDP via TURN (3478) — higher reliability, works on any NAT");
-                sb.AppendLine("  3. Direct UDP via STUN — best-effort, may fail on symmetric NAT");
-                sb.AppendLine();
-                sb.AppendLine("Ensure UDP 3478 to 51.5.0.0/16 is allowed outbound and bypasses VPN/SWG.");
-                result.RemediationText = "UDP-based Direct Stream Shortpath failed. Ensure UDP 3478 outbound to 51.5.0.0/16 is allowed and bypasses VPN/SWG.";
-                result.RemediationUrl = "https://learn.microsoft.com/windows-365/enterprise/understanding-remote-desktop-protocol-traffic";
-            }
-            else if (hasConnection && !string.IsNullOrEmpty(protocol))
-            {
-                result.Status = protocol.Contains("UDP") ? "Passed" : "Warning";
-                result.ResultValue = protocol;
-            }
-            else
-            {
-                if (!hasConnection)
-                {
-                    result.Status = "Skipped";
-                    result.ResultValue = "No recent connection detected";
-                    sb.AppendLine("No Direct Stream connection events found in the last 24 hours.");
-                    sb.AppendLine("Connect to your Cloud PC and re-run to detect transport.");
-                }
-                else
-                {
-                    result.Status = "Info";
-                    result.ResultValue = "Connection detected — transport undetermined";
-                    sb.AppendLine("ℹ Direct Stream connection found but transport type could not be determined.");
-                    sb.AppendLine("  Re-run while actively connected for more detailed results.");
-                }
-            }
-
-            result.DetailedInfo = sb.ToString().Trim();
         }
-        catch (Exception ex) { result.Status = "Error"; result.ResultValue = ex.Message; }
+        catch (Exception ex) when (ex is InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            sb.AppendLine($"RemoteFX counters unavailable: {ex.Message}");
+        }
+        result.DetailedInfo = sb.ToString().Trim();
         return Task.FromResult(result);
     }
 
@@ -10205,6 +10019,7 @@ partial class Program
         string? prevRouteHash = null;
         EnvFingerprint? prevEnv = null;
         string? previousSockets = null;
+        string? previousAgents = null;
         int routeChangeCount = 0;
         var gatewayBaseline = new List<double>();
         var egressTransitions = new EgressTransitionTracker(allowPoolRotation: _isCloudPcMode);
@@ -10219,14 +10034,17 @@ partial class Program
                 sampleNum++;
                 var ts = DateTime.UtcNow;
 
+                // Timestamp the socket and route observations before network probes can time out.
+                string routeHash = SampleRelevantRouteFingerprint(gatewayIp != null ? IpToUint32(gatewayIp) : null);
+                var env = CaptureEnvFingerprint();
+                var currentPath = SampleWindowsPath(gatewayIp, stunEp?.Address);
+
                 // Lightweight probes (sequential to keep system load minimal).
                 double? gwRtt = gatewayIp != null ? await SampleTcpConnectRtt(gatewayIp, 443) : null;
                 var (sRtt, jitter, loss, egress) = stunEp != null
                     ? await SampleStunBurst(stunEp)
                     : ((double?)null, (double?)null, (double?)null, (string?)null);
                 double? dns = await SampleDnsResolve(gatewayHost);
-                string routeHash = SampleRelevantRouteFingerprint(gatewayIp != null ? IpToUint32(gatewayIp) : null);
-                var env = CaptureEnvFingerprint();
 
                 var anomalies = new List<string>();
 
@@ -10271,7 +10089,7 @@ partial class Program
                 {
                     anomalies.Add("jitter");
                     events.Add(new WatchEvent { ElapsedSeconds = Math.Round(elapsed, 1), Timestamp = ts, Kind = "anomaly", Severity = jitter.Value > 50 ? "critical" : "warning", Track = "jitter",
-                        Message = $"UDP jitter {jitter.Value:F0}ms to TURN relay — Direct Stream Shortpath quality degraded." });
+                        Message = $"UDP probe jitter {jitter.Value:F0}ms to TURN relay." });
                 }
 
                 if (loss.HasValue && loss.Value > 2)
@@ -10311,7 +10129,6 @@ partial class Program
                             Message = DescribeChange("Active adapters", p.Adapters, env.Adapters) });
                 }
                 prevEnv = env;
-                var currentPath = SampleWindowsPath(gatewayIp, stunEp?.Address);
                 if (routeChanged || environmentChanged || gatewayIp == null || stunEp == null)
                 {
                     gatewayIp = await RefreshWatchAddress(gatewayHost) ?? gatewayIp;
@@ -10320,16 +10137,27 @@ partial class Program
                 }
 
                 var socketSummary = string.Join(", ", currentPath.Live.Select(s => $"{s.Kind}: {s.Process} PID {s.Pid}: {s.Local} -> {s.Remote} on {s.Adapter} {s.Listener}".Trim()).Order());
-                if (routeChanged || environmentChanged || (previousSockets != null && previousSockets != socketSummary))
+                if (routeChanged || environmentChanged || (previousSockets != socketSummary && (previousSockets != null || socketSummary.Length > 0)))
                 {
                     events.Add(new WatchEvent
                     {
-                        ElapsedSeconds = Math.Round(elapsed, 1), Timestamp = ts, Kind = "context", Severity = "info", Track = "route",
-                        Message = $"Local routes: TCP {currentPath.Gateway?.Kind ?? "unknown"}, UDP {currentPath.Relay?.Kind ?? "unknown"}. " +
-                            $"Live Direct Stream client sockets: {(socketSummary.Length == 0 ? "none observed" : socketSummary)}"
+                        ElapsedSeconds = Math.Round(elapsed, 1), Timestamp = ts, Kind = "context", Severity = "info", Track = "sockets",
+                        Message = $"Probe routes: Gateway {currentPath.Gateway?.Kind ?? "unknown"}, TURN {currentPath.Relay?.Kind ?? "unknown"}. " +
+                            $"Observed TCP sockets: {(socketSummary.Length == 0 ? "none observed" : socketSummary)}"
                     });
                 }
                 previousSockets = socketSummary;
+                if (currentPath.RunningAgents is string agents)
+                {
+                    if (previousAgents != null && previousAgents != agents)
+                        events.Add(new WatchEvent
+                        {
+                            Timestamp = ts, ElapsedSeconds = Math.Round(elapsed, 1), Kind = "context", Track = "agents",
+                            Message = DescribeChange("Network software", previousAgents, agents) +
+                                " A running process does not establish tunnel use."
+                        });
+                    previousAgents = agents;
+                }
 
                 var egressDecision = egressTransitions.Observe(egress, routeChanged, environmentChanged);
                 if (egressDecision.Kind == EgressTransitionKind.Warning)
@@ -10386,6 +10214,14 @@ partial class Program
             if (handler != null) Console.CancelKeyPress -= handler;
         }
 
+        var end = DateTime.UtcNow;
+        var coverage = samples.SelectMany(s => s.WindowsPath?.Notes ?? []).Distinct().ToList();
+        if (sampleNum > samples.Count) coverage.Add($"Only the most recent {samples.Count} socket samples were retained.");
+        var signals = SessionEvidence.Read(_isCloudPcMode, start, end, coverage);
+        SessionEvidence.AddTimeline(events, signals, start);
+        Console.WriteLine($"  Session events: {signals.Count}. {SessionEvidence.Summary(signals)}");
+        foreach (var note in coverage) Console.WriteLine($"  {note}");
+
         // ── Verdict ──
         int critEvents = events.Count(e => e.Severity == "critical");
         int warnEvents = events.Count(e => e.Severity == "warning");
@@ -10398,7 +10234,7 @@ partial class Program
         else if (critEvents > 0)
         {
             verdict = "degraded";
-            summary = $"Transport quality degraded during the watch ({critEvents} critical, {warnEvents} warning events) although the W365 route stayed stable.";
+            summary = $"Scanner probe quality degraded ({critEvents} critical, {warnEvents} warning events). No route changes observed.";
         }
         else if (warnEvents > 0)
         {
@@ -10408,13 +10244,15 @@ partial class Program
         else
         {
             verdict = "stable";
-            summary = $"Stable for the full watch ({samples.Count} samples over {FormatDuration(startSw.Elapsed)}). No route changes or quality anomalies.";
+            summary = $"No route changes or probe quality anomalies observed ({samples.Count} samples over {FormatDuration(startSw.Elapsed)}).";
         }
 
         var output = new WatchOutput
         {
             Timestamp = start,
-            EndTimestamp = DateTime.UtcNow,
+            EndTimestamp = end,
+            SessionSignals = signals,
+            CoverageNotes = coverage,
             ScannerVersion = typeof(Program).Assembly.GetName().Version?.ToString() ?? "unknown",
             MachineName = Environment.MachineName,
             OsVersion = Environment.OSVersion.ToString(),
@@ -10911,6 +10749,8 @@ class ScanOutput
 
 class WatchOutput
 {
+    public List<SessionSignal> SessionSignals { get; set; } = [];
+    public List<string> CoverageNotes { get; set; } = [];
     [JsonPropertyName("type")]
     public string Type { get; set; } = "watch-timeline";
 

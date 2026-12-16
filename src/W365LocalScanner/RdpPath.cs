@@ -199,11 +199,13 @@ partial class Program
             var processes = RunningNetworkProcesses();
             foreach (var agent in _networkStackAgents.Where(a => processes.Values.Contains(a.proc, StringComparer.OrdinalIgnoreCase)))
                 path.Components.Add($"Running: {agent.label} ({agent.proc})");
-            if (!udp && !_isCloudPcMode)
+            if (!udp)
             {
                 var before = path.Notes.Count;
                 path.Live = ReadLiveGateways(processes, adapters.Values, vpn, path.Notes, path);
-                path.Incomplete |= path.Notes.Count > before;
+                path.Incomplete |= !_isCloudPcMode && path.Notes.Count > before;
+                if (_isCloudPcMode && path.Live.Count > 0)
+                    path.Notes.Add("Gateway sockets belong to the Remote Desktop Services process. They may serve other sessions on this host.");
                 if (path.Live.Any(x => x.Kind != "Gateway"))
                     path.Notes.Add("A client connection to a possible proxy does not identify the destination behind it.");
             }
@@ -255,6 +257,7 @@ partial class Program
 
     static readonly IPNetwork GatewayRange = IPNetwork.Parse("40.64.144.0/20");
     static readonly IPNetwork RelayRange = IPNetwork.Parse("51.5.0.0/16");
+    internal static bool IsTurnEndpoint(IPAddress ip) => RelayRange.Contains(ip);
     static bool InRange(IPAddress ip, bool udp) => (udp ? RelayRange : GatewayRange).Contains(ip);
 
     [DllImport("iphlpapi.dll")]
