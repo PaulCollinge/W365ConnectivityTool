@@ -3766,28 +3766,60 @@ async function updateKeyFindings(results) {
         const details = Object.entries(fields).filter(([key, value]) => value && key !== 'Assessment')
             .map(([key, value]) => `${key}: ${esc(value)}`);
         for (const s of p?.live || []) details.push(esc(`${s.process} PID ${s.pid}: ${s.local} → ${s.remote} ${s.listener || ''}`));
-        const technical = details.length
-            ? `<details><summary>View technical evidence</summary>${details.join('<br>')}<br>${rdpOptLink}</details>` : '';
-        let reason = p ? row.result.resultValue : `Legacy or incomplete result: ${row.result.resultValue || ''}`;
-        if (row.direct) {
-            reason = tcp ? 'Windows selected a physical adapter and no proxy was selected for the gateway test.'
-                : `The TURN test exited through ${p.turn?.organization || p.turn?.address || 'the recorded network'}.` +
-                    (row.sameIp ? ' HTTPS used the same public IP.' : '');
-        } else if (row.verdict === 'Conflicting evidence') {
-            reason = 'The routing evidence disagrees or the configured egress ranges are invalid. Review the observations below.';
-        } else if (row.verdict === 'VPN route selected') {
-            reason = 'Windows selected a VPN adapter, but the scanner did not get a response from the service.';
-        } else if (row.verdict === 'Unknown' && p) {
-            reason = p.live?.some(s => s.kind && s.kind !== 'Gateway')
-                ? 'An RDP client connected to a possible proxy. The destination behind it is unknown.'
-                : 'There is not enough evidence to establish whether this traffic bypassed a VPN or secure gateway.';
+        if (p?.components?.length) details.push('Running software may not handle this connection.');
+        if (row.result.resultValue) details.push(esc(row.result.resultValue));
+        const technical = `<details class="kf-routing-details"><summary>Technical details · ${tcp ? 'TCP 443' : 'UDP 3478'}</summary>` +
+            `${details.join('<br>')}<br>${rdpOptLink}</details>`;
+        const side = row.result.id.startsWith('L') ? 'Device' : 'Host';
+        const provider = p?.turn?.organization?.replace(/^AS\d+\s*/i, '').trim();
+        const service = tcp ? 'the gateway that starts the remote session' : 'the relay that can carry the session over UDP';
+        let title = row.summary;
+        let reason;
+        switch (row.verdict) {
+            case 'Appears direct':
+            case 'Likely bypassed':
+                title = 'Appears direct';
+                reason = tcp
+                    ? 'Windows chose your regular network connection for the gateway test. The scanner did not select a proxy.'
+                    : `The scanner ${provider ? `used ${provider} to reach` : 'reached'} the server that can relay your remote session.` +
+                        (row.sameIp ? ' The relay and web tests used the same public IP address.' : '');
+                break;
+            case 'Confirmed proxy':
+                title = 'A proxy accepted the test connection';
+                reason = 'Ask your network team whether the remote desktop gateway should bypass this proxy.';
+                break;
+            case 'VPN adapter match':
+                title = 'A live connection matches a VPN adapter';
+                reason = 'The remote desktop client used an address assigned to a VPN adapter. Check the VPN rules for the gateway.';
+                break;
+            case 'Likely tunnelled':
+                title = 'A VPN or secure gateway may be handling this traffic';
+                reason = `Ask your network team to check whether ${service} should bypass it.`;
+                break;
+            case 'Mixed routes':
+                title = 'Some addresses use different routes';
+                reason = `Check that the VPN rules cover all addresses for ${service}.`;
+                break;
+            case 'Conflicting evidence':
+                title = 'The results disagree';
+                reason = 'Check the network routes and configured public IP ranges before changing any policies.';
+                break;
+            case 'VPN route selected':
+                title = 'Windows selected a VPN, but the test got no reply';
+                reason = `Check whether the VPN allows connections to ${service}.`;
+                break;
+            case 'Not tested':
+                reason = 'Run the local scanner to check this connection.';
+                break;
+            default:
+                title = 'Could not confirm the route';
+                reason = p?.live?.some(s => s.kind && s.kind !== 'Gateway')
+                    ? 'The remote desktop client connected to a possible proxy, but the scanner could not see where it sent the traffic.'
+                    : 'Run the latest scanner while connected. If the result is still unclear, ask your network team to check the connection logs.';
         }
-        const live = fields['Live client connections'];
-        const agent = p?.components?.length && tcp
-            ? `<br>${esc(p.components.map(name => name.replace(/ \([^()]+\)$/, '')).join(' · '))}. This does not mean the software handled RDP.` : '';
         add(row.warning ? 'kf-issue' : row.direct ? 'kf-direct' : 'kf-path',
-            `${row.label} ${tcp ? '443' : '3478'}`, esc(row.verdict === 'Unknown' ? row.text : row.summary),
-            `${esc(reason)}${live ? `<br>Live client connections: ${esc(live)}` : ''}${agent}${technical}`);
+            `${side} · ${tcp ? 'Initial connection' : 'Session relay'}`, esc(title),
+            `<span class="kf-routing-reason">${esc(reason)}</span>${technical}`);
     }
     if (routingRows.length && r('17b')?.resultValue && !['NotRun', 'Skipped', 'Pending'].includes(r('17b').status)) {
         add('kf-path', 'Recent RDP transport', esc(r('17b').resultValue), 'Recent events can include other sessions. Transport type alone does not establish VPN bypass.');
@@ -3974,7 +4006,9 @@ async function updateKeyFindings(results) {
     } else if (observations.length) {
         badgeCls = 'ok'; badgeIcon = 'ℹ';
         headline = 'No blocking issues detected';
-        subline = 'Routing observations are shown separately. A scanner probe cannot verify session bypass.';
+        subline = routingRows.every(row => row.direct)
+            ? 'These tests suggest no routing changes are needed. Windows App may use different network rules.'
+            : 'The scanner could not confirm every route. Review the results below before changing network settings.';
     } else {
         badgeCls = 'ok'; badgeIcon = '✓';
         headline = 'Configuration is as expected';
@@ -4044,7 +4078,7 @@ async function updateKeyFindings(results) {
                 `<button class="kf-disclose" aria-expanded="${startOpen}" ` +
                 `onclick="this.setAttribute('aria-expanded', this.getAttribute('aria-expanded')==='true'?'false':'true'); this.parentElement.querySelector('.kf-rows').classList.toggle('open');">` +
                     `<span class="chev">▶</span><span class="ddot"></span>` +
-                    `<span class="lbl">${okCount} check${okCount > 1 ? 's' : ''} confirmed correct &amp; expected</span>` +
+                    `<span class="lbl">${okCount} check${okCount === 1 ? '' : 's'} with no issues reported</span>` +
                     `<span class="meta">${metaPreview}${confirmed.length > 8 ? ' …' : ''}</span>` +
                 `</button>` +
                 `<div class="kf-rows${startOpen ? ' open' : ''}">${rowsHtml}</div>` +

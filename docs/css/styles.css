@@ -1005,6 +1005,18 @@ main {
     text-underline-offset: 2px;
 }
 .kf-sub a:hover { color: var(--accent-bright); }
+.kf-routing-reason {
+    display: block;
+    color: var(--text-secondary);
+    font-size: var(--text-sm);
+    line-height: 1.5;
+}
+.kf-routing-details { margin-top: 4px; }
+.kf-routing-details summary {
+    cursor: pointer;
+    color: var(--accent);
+    font-size: var(--text-sm);
+}
 .kf-row-val .kf-tag,
 .kf-desc .kf-tag {
     display: inline-block;

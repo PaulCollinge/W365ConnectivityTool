@@ -43,7 +43,7 @@ remains a warning. Client mode continues to warn on every egress-IP change.
 
 ## RDP routing evidence
 
-Scanner 1.16 reports gateway TCP 443 and TURN UDP 3478 separately on the client and host. Select **View technical evidence** for the tested address, response time, Windows routes, winning adapters and running components. Session Watch records endpoint routes and, on clients, established IPv4 gateway sockets and connections to recognised local agents. A client connection to a proxy is not proof of what that proxy forwarded.
+Scanner 1.16 reports the **Initial connection** (gateway TCP 443) and **Session relay** (TURN UDP 3478) separately for the user's device and the remote host. Expand **Technical details** to see the tested address, response time, Windows routes, selected adapters and running software. Session Watch records endpoint routes and, on clients, established IPv4 gateway sockets and connections to recognised local agents. A client connection to a proxy is not proof of what that proxy forwarded.
 
 - **VPN adapter match** means a live socket's local address matched an adapter identified by name, description or PPP type. It does not prove where that adapter sends traffic.
 - **Confirmed proxy** means the proxy accepted the scanner's HTTP CONNECT request. The scanner also reports the user proxy/PAC decision, static WinHTTP settings and its own proxy selection separately. A service or Windows App can use different settings.
