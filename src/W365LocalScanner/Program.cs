@@ -587,7 +587,7 @@ partial class Program
             Console.WriteLine($"║   {hostLabel,-18} Connectivity Scanner           ║");
             Console.WriteLine("╠══════════════════════════════════════════════════════╣");
             Console.WriteLine($"║   Running on {hostLabel,-20} — tests the        ║");
-            Console.WriteLine("║   server-side connectivity back to the RDP Gateway  ║");
+            Console.WriteLine("║   connection to the Direct Stream Gateway           ║");
             Console.WriteLine("║   and TURN relay. Import results into the web       ║");
             Console.WriteLine("║   dashboard alongside client-side results.          ║");
             Console.WriteLine("╚══════════════════════════════════════════════════════╝");
@@ -1105,11 +1105,11 @@ partial class Program
         }
 
         if (userLocation != null)
-            Console.WriteLine($"  RDP Egress:        {userLocation}");
+            Console.WriteLine($"  Direct Stream egress:  {userLocation}");
         if (gwLocation != null)
-            Console.WriteLine($"  RDP Gateway:       {gwLocation} ({gwDistance ?? "distance unknown"})");
+            Console.WriteLine($"  Direct Stream Gateway: {gwLocation} ({gwDistance ?? "distance unknown"})");
         if (turnLocation != null)
-            Console.WriteLine($"  TURN Relay:        {turnLocation} ({turnDistance ?? "distance unknown"})");
+            Console.WriteLine($"  TURN Relay:            {turnLocation} ({turnDistance ?? "distance unknown"})");
 
         if (userLocation == null && includeCloud)
             Console.WriteLine("  Location:          Could not determine (geo-IP unavailable)");
@@ -1197,7 +1197,7 @@ partial class Program
             {
                 Console.ForegroundColor = ConsoleColor.Yellow;
                 Console.WriteLine();
-                Console.WriteLine("  \u26A0 TLS inspection detected on RDP gateway — this can degrade");
+                Console.WriteLine("  \u26A0 TLS inspection detected on Direct Stream gateway — this can degrade");
                 Console.WriteLine("    performance and cause connection instability.");
                 Console.ResetColor();
             }
@@ -1489,13 +1489,13 @@ partial class Program
             new("L-LE-08", "Machine Performance", "Checks CPU, RAM, disk", "local", RunMachinePerformance),
             new("L-LE-09", "Teams Optimization", "Validates Teams AV redirect settings", "local", RunTeamsOptimization),
             new("L-LE-10", "Windows Firewall Audit", "Checks for firewall rules blocking W365 ports", "local", RunFirewallAudit),
-            new("L-LE-11", "RDP Group Policy Check", "Checks for GP/registry settings affecting RDP", "local", RunRdpGroupPolicyCheck),
+            new("L-LE-11", "Direct Stream Group Policy Check", "Checks for GP/registry settings affecting Direct Stream", "local", RunRdpGroupPolicyCheck),
             new("L-LE-12", "WiFi Channel Congestion", "Scans nearby WiFi networks for channel congestion", "local", RunWifiChannelCongestion),
-            new("L-LE-13", "RDP Client Version", "Checks installed Windows App / Remote Desktop client version", "local", RunRdpClientVersion),
+            new("L-LE-13", "Direct Stream Client Version", "Checks installed Windows App / Remote Desktop client version", "local", RunRdpClientVersion),
             new("L-LE-14", "DNS Server Identification", "Identifies configured and active DNS resolvers and classifies provider", "local", RunDnsServerIdentification),
             new("L-LE-15", "Path MTU Discovery", "Discovers maximum transmission unit to key W365/AVD endpoints", "local", RunPathMtuDiscovery),
             new("L-LE-16", "NIC Driver Analysis", "Analyzes network adapter drivers for age and known issues impacting connectivity", "local", RunNicDriverAnalysis),
-            new("L-LE-17", "Network Stack Agents", "Inventories VPN/SWG/proxy/security agents in the host network stack that can affect RDP Shortpath UDP (informational)", "local", RunNetworkStackAgents),
+            new("L-LE-17", "Network Stack Agents", "Inventories VPN/SWG/proxy/security agents in the host network stack that can affect Direct Stream Shortpath UDP (informational)", "local", RunNetworkStackAgents),
 
             // ── Endpoint Access ──
             new("L-EP-01", "Certificate Endpoints (Port 80)", "Tests TCP 80 connectivity to certificate endpoints", "endpoint", RunCertEndpointTest),
@@ -1503,7 +1503,7 @@ partial class Program
 
             // ── TCP Based RDP Connectivity ──
             new("L-TCP-03", "DNS Resolution Performance", "Measures pure DNS resolution time for key W365 endpoints", "tcp", RunDnsPerformance),
-            new("L-TCP-04", "Gateway & Service Connectivity", "Tests AFD gateway discovery, RDP gateway reachability, RDWeb feed, and authentication endpoints", "tcp", RunGatewayConnectivity),
+            new("L-TCP-04", "Gateway & Service Connectivity", "Tests AFD gateway discovery, Direct Stream gateway reachability, RDWeb feed, and authentication endpoints", "tcp", RunGatewayConnectivity),
             new("L-TCP-05", "DNS CNAME Chain Analysis", "Traces DNS CNAME chain for gateway", "tcp", RunDnsCnameChain),
             new("L-TCP-08", "DNS Hijacking Check", "Verifies gateway DNS resolves to legitimate Microsoft IPs", "tcp", RunDnsHijackingCheck),
             new("L-TCP-09", "Gateway Used", "Shows which gateway edge node and IP are being used", "tcp", RunGatewayUsed),
@@ -1519,8 +1519,8 @@ partial class Program
             new("L-UDP-07", "TURN Proxy/VPN Detection", "Detects UDP-blocking proxy/VPN", "udp", RunTurnProxyVpn),
 
             // ── Live Connection Diagnostics ──
-            new("17", "Active RDP Session Detection", "Detects remote session or RDP clients", "cloud", RunActiveSession),
-            new("17b", "RDP Transport Protocol", "TCP vs UDP from event logs", "cloud", RunTransportProtocol),
+            new("17", "Active Direct Stream Session Detection", "Detects remote session or Direct Stream clients", "cloud", RunActiveSession),
+            new("17b", "Direct Stream Transport Protocol", "TCP vs UDP from event logs", "cloud", RunTransportProtocol),
             new("17c", "UDP Shortpath Readiness", "STUN test to TURN relay", "cloud", RunUdpReadiness),
             new("18", "Session Round-Trip Latency", "Measures RTT to Cloud PC", "cloud", RunSessionLatency),
             new("19", "Session Frame Rate & Bandwidth", "RemoteFX Graphics counters", "cloud", RunFrameRate),
@@ -1528,9 +1528,9 @@ partial class Program
             new("21", "Frame Drops & Packet Loss", "Detects dropped frames and packet loss", "cloud", RunPacketLoss),
             new("22", "Cloud PC Teams Optimization", "Checks Teams AV redirection", "cloud", RunCloudTeamsOptimization),
             new("24", "VPN Connection Performance", "Detects VPN impact", "cloud", RunCloudVpnPerformance),
-            new("25", "RDP TLS Inspection", "Checks for TLS interception on RDP gateway", "cloud", RunCloudTlsInspection),
-            new("26", "RDP Traffic Routing", "Validates VPN/SWG bypass for RDP endpoints", "cloud", RunCloudTrafficRouting),
-            new("27", "RDP Local Egress", "Checks traffic egresses locally to nearest gateway", "cloud", RunCloudLocalEgress),
+            new("25", "Direct Stream TLS Inspection", "Checks for TLS interception on Direct Stream gateway", "cloud", RunCloudTlsInspection),
+            new("26", "Direct Stream Traffic Routing", "Validates VPN/SWG bypass for Direct Stream endpoints", "cloud", RunCloudTrafficRouting),
+            new("27", "Direct Stream Local Egress", "Checks traffic egresses locally to nearest gateway", "cloud", RunCloudLocalEgress),
         };
 
         // Microsoft-internal self-host endpoint probe. Added AUTOMATICALLY only when
@@ -1551,11 +1551,11 @@ partial class Program
             // ── Cloud PC Environment ──
             new("C-LE-01", "Cloud PC Location", "Identifies Azure region and public IP of the Cloud PC", "cloudpc-env", RunCpcLocation),
             new("C-LE-02", "Cloud PC Network Info", "Shows network adapters and ISP on the Cloud PC", "cloudpc-env", RunCpcNetworkInfo),
-            new("C-LE-05", "Network Stack Agents (Cloud PC)", "Inventories VPN/SWG/proxy/security agents in the Cloud PC network stack that can affect RDP Shortpath UDP (informational)", "cloudpc-env", RunCpcNetworkStackAgents),
+            new("C-LE-05", "Network Stack Agents (Cloud PC)", "Inventories VPN/SWG/proxy/security agents in the Cloud PC network stack that can affect Direct Stream Shortpath UDP (informational)", "cloudpc-env", RunCpcNetworkStackAgents),
 
             // ── Cloud PC → Gateway/TURN Connectivity ──
             new("C-TCP-03", "DNS Resolution Performance (Cloud PC)", "Measures pure DNS resolution time from Cloud PC", "cloudpc-tcp", RunCpcDnsPerformance),
-            new("C-TCP-04", "Gateway Connectivity (Cloud PC)", "Tests RDP Gateway reachability from Cloud PC", "cloudpc-tcp", RunCpcGatewayConnectivity),
+            new("C-TCP-04", "Gateway Connectivity (Cloud PC)", "Tests Direct Stream Gateway reachability from Cloud PC", "cloudpc-tcp", RunCpcGatewayConnectivity),
             new("C-TCP-05", "DNS CNAME Chain (Cloud PC)", "Validates DNS chain from Cloud PC", "cloudpc-tcp", RunCpcDnsCnameChain),
             new("C-TCP-06", "TLS Inspection (Cloud PC)", "Checks for TLS interception on Cloud PC", "cloudpc-tcp", RunCpcTlsInspection),
             new("C-TCP-07", "Proxy / VPN / SWG (Cloud PC)", "Detects proxy, VPN, SWG on Cloud PC", "cloudpc-tcp", RunCpcProxyVpnDetection),
@@ -1569,7 +1569,7 @@ partial class Program
 
             // ── Cloud PC RDP Egress Validation ──
             new("C-NET-01", "Azure IMDS Metadata", "Reads VM metadata from Azure Instance Metadata Service", "cloudpc-env", RunCpcImdsMetadata),
-            new("C-NET-02", "RDP path summary", "Summarizes gateway and TURN evidence from this host", "cloudpc-tcp", RunCpcRdpEgressInAzure),
+            new("C-NET-02", "Direct Stream path summary", "Summarizes gateway and TURN evidence from this host", "cloudpc-tcp", RunCpcRdpEgressInAzure),
 
             // ── Azure Fabric (WireServer + IMDS) ──
             // Probes that surface third-party EDR / WFP / proxy / NSG interference with the
@@ -1582,7 +1582,7 @@ partial class Program
             new("C-AZ-03", "Azure Fabric: Instance Metadata Service (IMDS)", "HTTP GET to 169.254.169.254 with 'Metadata: true' header — verifies IMDS reachability and that headers are not being stripped by a proxy", "cloudpc-azure", RunCpcAzureFabricImds),
 
             // ── Cloud PC Shortpath Config ──
-            new("C-LE-04", "Shortpath Managed Config", "Checks RDP Shortpath for managed networks prerequisites on session host", "cloudpc-env", RunCpcShortpathManagedConfig),
+            new("C-LE-04", "Shortpath Managed Config", "Checks Direct Stream Shortpath for managed networks prerequisites on session host", "cloudpc-env", RunCpcShortpathManagedConfig),
 
             // ── Cloud PC Endpoint & Speed ──
             // Note: C-EP-01 was removed in v1.10.1 — it duplicated a subset of C-EP-02
@@ -2494,7 +2494,7 @@ partial class Program
 
             // Check for blocking rules on key ports using Windows Firewall registry (locale-independent, no powershell)
             var portsToCheck = new[] {
-                (443, "TCP", "HTTPS (RDP gateway, AFD, auth)"),
+                (443, "TCP", "HTTPS (Direct Stream gateway, AFD, auth)"),
                 (3478, "UDP", "TURN relay (UDP Shortpath)"),
                 (80, "TCP", "Certificate endpoints (CRL/OCSP)")
             };
@@ -2536,11 +2536,11 @@ partial class Program
                 if (rdpBlocks.Count > 0)
                 {
                     sb.AppendLine();
-                    sb.AppendLine("═══ RDP Application Block Rules ═══");
+                    sb.AppendLine("═══ Direct Stream Application Block Rules ═══");
                     foreach (var rule in rdpBlocks)
                     {
                         sb.AppendLine($"  DisplayName : {rule.Name}");
-                        issues.Add("Outbound firewall rule explicitly blocks RDP client application");
+                        issues.Add("Outbound firewall rule explicitly blocks Direct Stream client application");
                     }
                 }
             }
@@ -2579,7 +2579,7 @@ partial class Program
 
     static Task<TestResult> RunRdpGroupPolicyCheck()
     {
-        var result = new TestResult { Id = "L-LE-11", Name = "RDP Group Policy Check", Category = "local" };
+        var result = new TestResult { Id = "L-LE-11", Name = "Direct Stream Group Policy Check", Category = "local" };
         try
         {
             var sb = new StringBuilder();
@@ -2642,7 +2642,7 @@ partial class Program
                     var compression = key.GetValue("MaxCompressionLevel");
                     if (compression != null && Convert.ToInt32(compression) == 0)
                     {
-                        issues.Add("RDP compression disabled by policy (MaxCompressionLevel=0)");
+                        issues.Add("Direct Stream compression disabled by policy (MaxCompressionLevel=0)");
                     }
 
                     // AVC444ModePreferred / AVCHardwareEncodePreferred
@@ -2689,7 +2689,7 @@ partial class Program
             if (issues.Count == 0)
             {
                 result.Status = "Passed";
-                result.ResultValue = "No restrictive RDP Group Policies detected";
+                result.ResultValue = "No restrictive Direct Stream Group Policies detected";
                 sb.AppendLine("  ✓ No problematic Terminal Services policies found");
             }
             else
@@ -2880,7 +2880,7 @@ partial class Program
     /// </summary>
     static async Task<TestResult> RunRdpClientVersion()
     {
-        var result = new TestResult { Id = "L-LE-13", Name = "RDP Client Version", Category = "local" };
+        var result = new TestResult { Id = "L-LE-13", Name = "Direct Stream Client Version", Category = "local" };
         try
         {
             var sb = new StringBuilder();
@@ -2949,7 +2949,7 @@ partial class Program
                 var fvi = System.Diagnostics.FileVersionInfo.GetVersionInfo(mstscPath);
                 if (Version.TryParse(fvi.FileVersion?.Split(' ')[0], out var mstscVer))
                 {
-                    sb.AppendLine($"Built-in RDP Client (mstsc.exe): {mstscVer}");
+                    sb.AppendLine($"Remote Desktop Connection (mstsc.exe): {mstscVer}");
                     if (primaryClient == null) { primaryClient = "mstsc"; primaryVersion = mstscVer; }
                     foundAny = true;
                 }
@@ -3015,9 +3015,9 @@ partial class Program
             else if (primaryClient == "mstsc" && primaryVersion != null)
             {
                 sb.AppendLine();
-                sb.AppendLine("\u26a0 Only the built-in RDP client (mstsc.exe) is installed.");
+                sb.AppendLine("\u26a0 Only Remote Desktop Connection (mstsc.exe) is installed.");
                 sb.AppendLine("  Windows App is recommended for the best Windows 365 / AVD experience.");
-                sb.AppendLine("  It supports RDP Shortpath, Teams AV redirect, and auto-updates.");
+                sb.AppendLine("  It supports Direct Stream Shortpath, Teams AV redirect, and auto-updates.");
                 result.Status = "Warning";
                 result.ResultValue = $"mstsc.exe only — Windows App recommended";
                 result.RemediationUrl = "https://learn.microsoft.com/windows-app/get-started-connect-devices-desktops-apps";
@@ -3025,8 +3025,8 @@ partial class Program
             else if (!foundAny)
             {
                 result.Status = "Warning";
-                result.ResultValue = "No RDP client detected";
-                sb.AppendLine("Could not detect any RDP client installation.");
+                result.ResultValue = "No Direct Stream client detected";
+                sb.AppendLine("Could not detect any Direct Stream client installation.");
                 result.RemediationUrl = "https://learn.microsoft.com/windows-app/get-started-connect-devices-desktops-apps";
             }
             else
@@ -3288,14 +3288,14 @@ partial class Program
             "telesat", "oneweb", "iridium", "globalstar", "thuraya", "bgan", "ses astra",
             "sky muster", "tooway", "konnect", "cobham satcom"];
         if (satPatterns.Any(p => lower.Contains(p)))
-            return ("Satellite Internet", "Satellite connections have 500-800ms+ latency. RDP sessions will be noticeably laggy and UDP Shortpath may not work reliably.");
+            return ("Satellite Internet", "Satellite connections have 500-800ms+ latency. Direct Stream sessions will be noticeably laggy and UDP Shortpath may not work reliably.");
 
         // Aircraft WiFi (satellite-backed)
         string[] aircraftPatterns = ["gogo", "panasonic avionics", "global eagle", "anuvu",
             "thales inflyt", "inflyt", "smartsky", "honeywell aerospace",
             "sitaonair", "sita onair", "aeromobile", "boingo wireless", "a2n"];
         if (aircraftPatterns.Any(p => lower.Contains(p)))
-            return ("Aircraft WiFi", "Aircraft WiFi uses satellite backhaul with 600ms+ latency, packet loss, and bandwidth caps. RDP will be severely degraded.");
+            return ("Aircraft WiFi", "Aircraft WiFi uses satellite backhaul with 600ms+ latency, packet loss, and bandwidth caps. Direct Stream will be severely degraded.");
 
         // Hotel/guest WiFi
         string[] hotelPatterns = ["nomadix", "guest-tek", "guesttek", "ruckus hospitality"];
@@ -3403,7 +3403,7 @@ partial class Program
                         }
                         else
                         {
-                            sb.AppendLine($"  ✓ MTU adequate for RDP traffic");
+                            sb.AppendLine($"  ✓ MTU adequate for Direct Stream traffic");
                         }
                         minMtu = Math.Min(minMtu, mtu);
                     }
@@ -3456,7 +3456,7 @@ partial class Program
                             1480 => "GRE / IP-in-IP tunnel \u2014 typical for some corporate networks",
                             1452 => "PPPoE with additional VLAN tag",
                             1428 => "PPPoE + IPSec",
-                            < 1400 => "very low \u2014 likely VPN tunnel or aggressive QoS clamping; may impact RDP",
+                            < 1400 => "very low \u2014 likely VPN tunnel or aggressive QoS clamping; may impact Direct Stream",
                             _ => "non-standard \u2014 may be VPN, tunnel, or carrier-side clamping"
                         };
                         bool benign = mtu == 1492 || mtu == 1480 || mtu == 1452;
@@ -3609,11 +3609,11 @@ partial class Program
 
         // Killer Networking — Advanced Stream Detect can deprioritize RDP traffic
         ("Killer", null,
-            "Intel Killer networking adapters use Advanced Stream Detect which can deprioritize RDP/UDP traffic. If experiencing poor session quality, disable 'Advanced Stream Detect' in Killer Control Center"),
+            "Intel Killer networking adapters use Advanced Stream Detect which can deprioritize Direct Stream/UDP traffic. If experiencing poor session quality, disable 'Advanced Stream Detect' in Killer Control Center"),
 
         // Cisco AnyConnect — MTU issues with UDP can break RDP Shortpath
         ("Cisco AnyConnect", null,
-            "Cisco AnyConnect virtual adapter can fragment UDP packets and interfere with RDP Shortpath. If UDP connectivity fails, check AnyConnect MTU settings"),
+            "Cisco AnyConnect virtual adapter can fragment UDP packets and interfere with Direct Stream Shortpath. If UDP connectivity fails, check AnyConnect MTU settings"),
     ];
 
     /// <summary>
@@ -3849,7 +3849,7 @@ partial class Program
             // ── Step 2: Test the actual discovered gateway directly ──
             if (!string.IsNullOrEmpty(discoveredGateway))
             {
-                sb.AppendLine($"  {discoveredGateway}:443  [RDP Gateway]");
+                sb.AppendLine($"  {discoveredGateway}:443  [Direct Stream Gateway]");
                 try
                 {
                     var gwIps = await Dns.GetHostAddressesAsync(discoveredGateway);
@@ -3899,13 +3899,13 @@ partial class Program
                 catch (OperationCanceledException)
                 {
                     sb.AppendLine($"    ✗ TCP timed out (5s)");
-                    issues.Add($"{discoveredGateway} (RDP Gateway): TCP blocked or timed out");
+                    issues.Add($"{discoveredGateway} (Direct Stream Gateway): TCP blocked or timed out");
                 }
                 catch (Exception ex)
                 {
                     var msg = ex.InnerException?.Message ?? ex.Message;
                     sb.AppendLine($"    ✗ Failed: {msg}");
-                    issues.Add($"{discoveredGateway} (RDP Gateway): {msg}");
+                    issues.Add($"{discoveredGateway} (Direct Stream Gateway): {msg}");
                 }
                 sb.AppendLine();
             }
@@ -4108,8 +4108,8 @@ partial class Program
             var endpoints = new (string host, int port, string role)[]
             {
                 ("deschutes-sh.microsoft.com", 443, "Cloud PC control plane (Deschutes self-host)"),
-                ("afdfp-rdgateway-r0.wvdselfhost.microsoft.com", 443, "RDP Gateway AFD (self-host r0)"),
-                ("afdfp-rdgateway-r1.wvdselfhost.microsoft.com", 443, "RDP Gateway AFD (self-host r1)"),
+                ("afdfp-rdgateway-r0.wvdselfhost.microsoft.com", 443, "Direct Stream Gateway AFD (self-host r0)"),
+                ("afdfp-rdgateway-r1.wvdselfhost.microsoft.com", 443, "Direct Stream Gateway AFD (self-host r1)"),
             };
 
             var sb = new StringBuilder();
@@ -4169,7 +4169,7 @@ partial class Program
             if (intercepted.Count > 0)
             {
                 sb.AppendLine($"⚠ Possible TLS inspection on: {string.Join(", ", intercepted)}");
-                sb.AppendLine("  An inline proxy/SWG presenting its own certificate can break self-host RDP.");
+                sb.AppendLine("  An inline proxy/SWG presenting its own certificate can break self-host Direct Stream.");
             }
             if (issues.Count > 0)
             {
@@ -4206,8 +4206,8 @@ partial class Program
             var endpoints = new (string host, int port, string role)[]
             {
                 ("deschutes-sh.microsoft.com", 443, "Cloud PC control plane (Deschutes self-host)"),
-                ("afdfp-rdgateway-r0.wvdselfhost.microsoft.com", 443, "RDP Gateway AFD (self-host r0)"),
-                ("afdfp-rdgateway-r1.wvdselfhost.microsoft.com", 443, "RDP Gateway AFD (self-host r1)"),
+                ("afdfp-rdgateway-r0.wvdselfhost.microsoft.com", 443, "Direct Stream Gateway AFD (self-host r0)"),
+                ("afdfp-rdgateway-r1.wvdselfhost.microsoft.com", 443, "Direct Stream Gateway AFD (self-host r1)"),
             };
 
             var sb = new StringBuilder();
@@ -4267,7 +4267,7 @@ partial class Program
             if (intercepted.Count > 0)
             {
                 sb.AppendLine($"⚠ Possible TLS inspection on: {string.Join(", ", intercepted)}");
-                sb.AppendLine("  An inline proxy/SWG presenting its own certificate can break self-host RDP.");
+                sb.AppendLine("  An inline proxy/SWG presenting its own certificate can break self-host Direct Stream.");
             }
 
             result.DetailedInfo = sb.ToString().Trim();
@@ -4406,7 +4406,7 @@ partial class Program
             sb.AppendLine();
 
             // ── Part 2: Actual RDP Gateway (discovered from AFD) ──
-            sb.AppendLine($"═══ Actual RDP Gateway ═══");
+            sb.AppendLine($"═══ Actual Direct Stream Gateway ═══");
             var (gwHost, gwDiscoveryMethod) = await DiscoverRdpGatewayFromAfd();
             if (!string.IsNullOrEmpty(gwHost))
             {
@@ -4463,12 +4463,12 @@ partial class Program
             }
             else
             {
-                sb.AppendLine($"  Could not discover RDP gateway from AFD");
+                sb.AppendLine($"  Could not discover Direct Stream gateway from AFD");
                 if (!string.IsNullOrEmpty(gwDiscoveryMethod))
                     sb.AppendLine($"  Reason: {gwDiscoveryMethod}");
                 sb.AppendLine($"  Note: Gateway discovery requires a reachable AFD endpoint.");
                 sb.AppendLine($"  A proxy, firewall, or GSA may prevent cookie-based discovery.");
-                issues.Add("Gateway discovery failed — cannot trace RDP gateway DNS chain");
+                issues.Add("Gateway discovery failed — cannot trace Direct Stream gateway DNS chain");
             }
 
             if (issues.Count > 0)
@@ -4529,11 +4529,11 @@ partial class Program
                 var regionCode = ExtractRegionFromGatewayFqdn(gwHost);
                 var regionName = regionCode != null ? GetAzureRegionName(regionCode) : null;
                 var regionLabel = regionName != null ? $" ({regionName})" : "";
-                sb.AppendLine($"Discovered RDP Gateway: {gwHost}{regionLabel}");
+                sb.AppendLine($"Discovered Direct Stream Gateway: {gwHost}{regionLabel}");
             }
             else
             {
-                sb.AppendLine($"⚠ Could not discover RDP gateway from AFD — falling back to rdweb.wvd.microsoft.com");
+                sb.AppendLine($"⚠ Could not discover Direct Stream gateway from AFD — falling back to rdweb.wvd.microsoft.com");
             }
             sb.AppendLine();
 
@@ -4594,7 +4594,7 @@ partial class Program
                         : $"Chain does not terminate at a trusted root — leaf issuer: {leafCert.Issuer}";
                     sb.AppendLine($"\n⚠ {interceptReason}");
                     sb.AppendLine("This indicates TLS inspection by a proxy, firewall, SWG, or network emulator.");
-                    sb.AppendLine("W365 RDP gateway connections MUST NOT be TLS-inspected.");
+                    sb.AppendLine("W365 Direct Stream gateway connections MUST NOT be TLS-inspected.");
                 }
                 else if (isPrivateLink)
                 {
@@ -4636,9 +4636,9 @@ partial class Program
             if (region != null)
             {
                 var friendly = GetAzureRegionFriendlyName(region);
-                return friendly != null ? $"[RDP Gateway — {friendly}]" : $"[RDP Gateway — {region}]";
+                return friendly != null ? $"[Direct Stream Gateway — {friendly}]" : $"[Direct Stream Gateway — {region}]";
             }
-            return "[RDP Gateway range]";
+            return "[Direct Stream Gateway range]";
         }
         // 40.64.0.0/10 — Azure / Microsoft
         if (b[0] == 40 && (b[1] & 0xC0) == 64) return "[Azure]";
@@ -4736,7 +4736,7 @@ partial class Program
             var sb = new StringBuilder();
             var targets = new List<(string host, string role)>
             {
-                ("afdfp-rdgateway-r1.wvd.microsoft.com", "RDP Gateway (AFD)"),
+                ("afdfp-rdgateway-r1.wvd.microsoft.com", "Direct Stream Gateway (AFD)"),
                 ("rdweb.wvd.microsoft.com", "AVD Web Access"),
                 ("login.microsoftonline.com", "Authentication"),
                 ("world.relay.avd.microsoft.com", "TURN Relay"),
@@ -4746,7 +4746,7 @@ partial class Program
             var (gwHost, _) = await DiscoverRdpGatewayFromAfd();
             if (!string.IsNullOrEmpty(gwHost))
             {
-                targets.Insert(1, (gwHost, "RDP Gateway (Regional)"));
+                targets.Insert(1, (gwHost, "Direct Stream Gateway (Regional)"));
             }
 
             int completed = 0;
@@ -5247,7 +5247,7 @@ partial class Program
             var sb = new StringBuilder();
             sb.AppendLine("Inventory of VPN / SWG / proxy / endpoint-security components that sit in the");
             sb.AppendLine("host network stack (WFP callouts, NDIS filters, LSPs, per-user UDP port");
-            sb.AppendLine("assignment). These CAN affect RDP Shortpath UDP independently of routing or");
+            sb.AppendLine("assignment). These CAN affect Direct Stream Shortpath UDP independently of routing or");
             sb.AppendLine("reachability — the case where UDP/TURN reachability probes pass yet the live");
             sb.AppendLine("session falls back to TCP.");
             sb.AppendLine();
@@ -5445,13 +5445,13 @@ partial class Program
             {
                 result.Status = "Passed";
                 result.ResultValue = $"TURN relay reachable at {reachableIp}:{port} — {rttMs}ms RTT";
-                result.DetailedInfo = $"Host: {host}\nPort: {port}\nResponse: {responseBytes} bytes\nLatency: {rttMs}ms\n\nRelay IPs probed (required range 51.5.0.0/16):\n{string.Join("\n", triedNotes)}\n\nNote: This tests UDP 3478 reachability via DNS-resolved IP(s). The actual session TURN relay is assigned by the RDP gateway (via CRLB anycast), not by client DNS.";
+                result.DetailedInfo = $"Host: {host}\nPort: {port}\nResponse: {responseBytes} bytes\nLatency: {rttMs}ms\n\nRelay IPs probed (required range 51.5.0.0/16):\n{string.Join("\n", triedNotes)}\n\nNote: This tests UDP 3478 reachability via DNS-resolved IP(s). The actual session TURN relay is assigned by the Direct Stream gateway (via CRLB anycast), not by client DNS.";
             }
             else
             {
                 result.Status = "Failed";
-                result.ResultValue = $"UDP 3478 blocked to all {relayIps.Count} TURN relay IP(s) tried (RDP Shortpath will not work)";
-                result.DetailedInfo = $"Host: {host}\nPort: {port}\n\nProbed every resolved relay IP in the required TURN range (51.5.0.0/16) and none responded to a STUN binding request, so outbound UDP 3478 is blocked by a firewall, VPN, or SWG:\n{string.Join("\n", triedNotes)}\n\nImpact: RDP Shortpath (the low-latency UDP transport) cannot be established. RDP will fall back to TCP over the gateway (port 443) so a session can still be made, but the experience is significantly degraded — higher latency, poor resilience to packet loss, and choppy video/scrolling. For a good W365 experience, UDP 3478 must be open.\n\nFix: allow outbound UDP 3478 to the AVD TURN range (51.5.0.0/16) through all firewalls and network security appliances.";
+                result.ResultValue = $"UDP 3478 blocked to all {relayIps.Count} TURN relay IP(s) tried (Direct Stream Shortpath will not work)";
+                result.DetailedInfo = $"Host: {host}\nPort: {port}\n\nProbed every resolved relay IP in the required TURN range (51.5.0.0/16) and none responded to a STUN binding request, so outbound UDP 3478 is blocked by a firewall, VPN, or SWG:\n{string.Join("\n", triedNotes)}\n\nImpact: Direct Stream Shortpath (the low-latency UDP transport) cannot be established. Direct Stream will fall back to TCP over the gateway (port 443) so a session can still be made, but the experience is significantly degraded — higher latency, poor resilience to packet loss, and choppy video/scrolling. For a good W365 experience, UDP 3478 must be open.\n\nFix: allow outbound UDP 3478 to the AVD TURN range (51.5.0.0/16) through all firewalls and network security appliances.";
                 result.RemediationUrl = "https://learn.microsoft.com/azure/virtual-desktop/rdp-shortpath?tabs=managed-networks";
             }
         }
@@ -5482,7 +5482,7 @@ partial class Program
                 var friendlyName = GetAzureRegionFriendlyName(azureRegion);
                 var label = friendlyName != null ? $"{friendlyName} ({azureRegion})" : azureRegion;
                 result.ResultValue = $"TURN relay (DNS): {label} ({ip})";
-                result.DetailedInfo = $"Host: {host}\nIP: {ip}\nAzure Region: {label}\nSource: Azure Service Tags (subnet mapping)\n\nNote: This is the TURN relay returned by client DNS (Azure Traffic Manager). The actual session TURN relay is assigned by the RDP gateway via CRLB anycast routing, which selects the nearest relay based on network proximity — not DNS. A mismatch between this location and your region indicates non-local DNS resolvers but does not affect session quality.";
+                result.DetailedInfo = $"Host: {host}\nIP: {ip}\nAzure Region: {label}\nSource: Azure Service Tags (subnet mapping)\n\nNote: This is the TURN relay returned by client DNS (Azure Traffic Manager). The actual session TURN relay is assigned by the Direct Stream gateway via CRLB anycast routing, which selects the nearest relay based on network proximity — not DNS. A mismatch between this location and your region indicates non-local DNS resolvers but does not affect session quality.";
                 result.Status = "Passed";
             }
             else
@@ -5497,7 +5497,7 @@ partial class Program
                         var region = geo.TryGetProperty("region", out var rProp) ? rProp.GetString() : "";
                         var country = geo.TryGetProperty("country", out var cProp) ? cProp.GetString() : "";
                         result.ResultValue = $"TURN relay (DNS): {city}, {region}, {country} ({ip})";
-                        result.DetailedInfo = $"Host: {host}\nIP: {ip}\nLocation: {city}, {region}, {country}\nSource: GeoIP (IP not in known Service Tags subnets)\n\nNote: This is the TURN relay returned by client DNS. The actual session TURN relay is assigned by the RDP gateway via CRLB anycast, not by client DNS.";
+                        result.DetailedInfo = $"Host: {host}\nIP: {ip}\nLocation: {city}, {region}, {country}\nSource: GeoIP (IP not in known Service Tags subnets)\n\nNote: This is the TURN relay returned by client DNS. The actual session TURN relay is assigned by the Direct Stream gateway via CRLB anycast, not by client DNS.";
                         result.Status = "Passed";
                     }
                     else
@@ -5995,11 +5995,11 @@ partial class Program
                     sb.AppendLine("✗ Neither required TURN relay responded.");
                 }
                 sb.AppendLine("  UDP port 3478 to 51.5.0.0/16 is blocked by a firewall, VPN, or SWG.");
-                sb.AppendLine("  RDP Shortpath for public networks will NOT work — RDP falls back to TCP via the gateway (port 443).");
+                sb.AppendLine("  Direct Stream Shortpath for public networks will NOT work — Direct Stream falls back to TCP via the gateway (port 443).");
                 sb.AppendLine("  A session can still be made over TCP, but the experience is significantly degraded (higher latency, poor under packet loss).");
                 result.Status = "Failed";
-                result.ResultValue = "STUN failed — UDP 3478 to required TURN range blocked (RDP Shortpath will not work)";
-                result.RemediationText = "Allow outbound UDP 3478 to the AVD TURN range (51.5.0.0/16) so RDP Shortpath can be used.";
+                result.ResultValue = "STUN failed — UDP 3478 to required TURN range blocked (Direct Stream Shortpath will not work)";
+                result.RemediationText = "Allow outbound UDP 3478 to the AVD TURN range (51.5.0.0/16) so Direct Stream Shortpath can be used.";
                 result.RemediationUrl = "https://learn.microsoft.com/azure/virtual-desktop/rdp-shortpath?tabs=managed-networks";
             }
             else if (mapped1 == null || mapped2 == null)
@@ -6022,7 +6022,7 @@ partial class Program
                 {
                     sb.AppendLine("However, STUN binding DID succeed against the required TURN range, which confirms:");
                     sb.AppendLine("  • Outbound UDP 3478 to 51.5.0.0/16 is NOT fully blocked");
-                    sb.AppendLine("  • RDP Shortpath via TURN relay should work");
+                    sb.AppendLine("  • Direct Stream Shortpath via TURN relay should work");
                     sb.AppendLine("  • STUN direct hole-punching may also work (NAT type unknown)");
                     result.Status = "Warning";
                     result.ResultValue = $"Partial STUN — NAT type undetermined ({working})";
@@ -6082,7 +6082,7 @@ partial class Program
                 sb.AppendLine("  Endpoint-Independent Mapping — the same external IP:port is used");
                 sb.AppendLine("  regardless of destination. This is the best NAT type for P2P/UDP.");
                 sb.AppendLine();
-                sb.AppendLine("RDP Shortpath for public networks is LIKELY to work.");
+                sb.AppendLine("Direct Stream Shortpath for public networks is LIKELY to work.");
                 sb.AppendLine();
                 sb.AppendLine("Shortpath modes available:");
                 sb.AppendLine("  • STUN (direct): Client ↔ Cloud PC via UDP hole-punching ✓");
@@ -6111,7 +6111,7 @@ partial class Program
 
                 if (ip1 != ip2)
                 {
-                    sb.AppendLine("Different public addresses can reflect NAT pools, multi-WAN or forwarding policy. Neither NAT type nor RDP bypass is established.");
+                    sb.AppendLine("Different public addresses can reflect NAT pools, multi-WAN or forwarding policy. Neither NAT type nor Direct Stream bypass is established.");
                     result.Status = "Info";
                     result.ResultValue = "Different STUN source IPs; NAT type uncertain";
                 }
@@ -6122,7 +6122,7 @@ partial class Program
                     sb.AppendLine("  This is Endpoint-Dependent Mapping (Symmetric NAT).");
                     sb.AppendLine("  ✓ This is STANDARD and EXPECTED in corporate environments.");
                     sb.AppendLine();
-                    sb.AppendLine("RDP Shortpath will use TURN relay for reliable UDP connectivity.");
+                    sb.AppendLine("Direct Stream Shortpath will use TURN relay for reliable UDP connectivity.");
                     sb.AppendLine("TURN relay provides excellent performance in enterprise environments.");
                     sb.AppendLine();
                     sb.AppendLine("NAT type reference:");
@@ -6428,7 +6428,7 @@ partial class Program
     // ── Test 17: Active RDP Session Detection ──
     static Task<TestResult> RunActiveSession()
     {
-        var result = new TestResult { Id = "17", Name = "Active RDP Session Detection", Category = "cloud" };
+        var result = new TestResult { Id = "17", Name = "Active Direct Stream Session Detection", Category = "cloud" };
         try
         {
             var sb = new StringBuilder();
@@ -6476,11 +6476,11 @@ partial class Program
                 if (clients.Count > 0)
                 {
                     sb.AppendLine();
-                    sb.AppendLine($"Found {clients.Count} active RDP client process(es):");
+                    sb.AppendLine($"Found {clients.Count} active Direct Stream client process(es):");
                     foreach (var c in clients)
                         sb.AppendLine(c);
                     sb.AppendLine();
-                    sb.AppendLine("Active RDP client detected on this machine.");
+                    sb.AppendLine("Active Direct Stream client detected on this machine.");
                     sb.AppendLine("Session metrics are gathered from event logs and TCP probes.");
                     sb.AppendLine("For full RemoteFX counters, run this tool inside the Cloud PC.");
 
@@ -6490,14 +6490,14 @@ partial class Program
                 else
                 {
                     sb.AppendLine();
-                    sb.AppendLine("No active RDP client processes found (msrdc.exe, mstsc.exe).");
+                    sb.AppendLine("No active Direct Stream client processes found (msrdc.exe, mstsc.exe).");
                     sb.AppendLine();
                     sb.AppendLine("To analyze an active session:");
                     sb.AppendLine("  1. Connect to your Cloud PC using Windows App or Remote Desktop");
                     sb.AppendLine("  2. Re-run these tests while connected");
 
                     result.Status = "Warning";
-                    result.ResultValue = "No active RDP session detected";
+                    result.ResultValue = "No active Direct Stream session detected";
                     result.RemediationText = "Connect to your Cloud PC and re-run to get live session metrics.";
                 }
             }
@@ -6510,7 +6510,7 @@ partial class Program
     // ── Test 17b: RDP Transport Protocol ──
     static Task<TestResult> RunTransportProtocol()
     {
-        var result = new TestResult { Id = "17b", Name = "RDP Transport Protocol", Category = "cloud" };
+        var result = new TestResult { Id = "17b", Name = "Direct Stream Transport Protocol", Category = "cloud" };
         try
         {
             var sb = new StringBuilder();
@@ -6547,7 +6547,7 @@ partial class Program
                             140 => "Transport Negotiated",
                             141 => "UDP Connected",
                             142 => "UDP Failed (TCP Fallback)",
-                            143 => "RDP Shortpath Connected",
+                            143 => "Direct Stream Shortpath Connected",
                             _ => $"Event {eid}"
                         };
                         sb.AppendLine($"  [{record.TimeCreated:HH:mm:ss}] {label}");
@@ -6557,7 +6557,7 @@ partial class Program
                         if (eid is 138 or 143)
                         {
                             shortpathConnected = true;
-                            protocol = "UDP (RDP Shortpath)";
+                            protocol = "UDP (Direct Stream Shortpath)";
                             // Event 138/143 message often contains the transport endpoint IP:port
                             // e.g. "Shortpath connected to 10.0.0.5:3390" or "...to 51.5.x.x:3478"
                             // Extract IP to classify managed vs public
@@ -6580,7 +6580,7 @@ partial class Program
                                 }
                             }
                         }
-                        if (eid == 141) { udpConnected = true; protocol = "UDP (RDP Shortpath)"; }
+                        if (eid == 141) { udpConnected = true; protocol = "UDP (Direct Stream Shortpath)"; }
                         if (eid == 142) { udpFailed = true; protocol = "TCP (Reverse Connect)"; }
                         if (eid is 131 or 135 or 138 or 141 or 142 or 143) break;
                     }
@@ -6601,7 +6601,7 @@ partial class Program
                 using var reader = new EventLogReader(query);
                 EventRecord? record;
                 int count = 0;
-                sb.AppendLine("RDP Client Events (last 24h):");
+                sb.AppendLine("Direct Stream Client Events (last 24h):");
                 while ((record = reader.ReadEvent()) != null && count < 200)
                 {
                     using (record)
@@ -6632,7 +6632,7 @@ partial class Program
                             if (eid == 1103)
                             {
                                 udpConnected = true;
-                                protocol = "UDP (RDP Shortpath)";
+                                protocol = "UDP (Direct Stream Shortpath)";
                                 break;
                             }
                             if ((msg.Contains("UDP", StringComparison.OrdinalIgnoreCase) ||
@@ -6648,7 +6648,7 @@ partial class Program
                 }
                 if (count == 0) sb.AppendLine("  (no events)");
             }
-            catch { sb.AppendLine("RDP Client log: not available"); }
+            catch { sb.AppendLine("Direct Stream Client log: not available"); }
 
             // Local UDP listeners and TCP connections cannot establish the remote UDP peer.
             if (_gatewayPath?.PathEvidence is { } snapshot)
@@ -6683,15 +6683,15 @@ partial class Program
                 if (!string.IsNullOrEmpty(shortpathType))
                 {
                     result.ResultValue = $"UDP Shortpath — {shortpathType} ⚡";
-                    sb.AppendLine("\nUDP transport observed in recent RDP activity.");
+                    sb.AppendLine("\nUDP transport observed in recent Direct Stream activity.");
                     sb.AppendLine($"  Type: {shortpathType}");
                     if (!string.IsNullOrEmpty(shortpathEndpoint))
                         sb.AppendLine($"  Endpoint: {shortpathEndpoint}");
                 }
                 else
                 {
-                    result.ResultValue = "UDP (RDP Shortpath) ⚡";
-                    sb.AppendLine("\nUDP transport observed in recent RDP activity.");
+                    result.ResultValue = "UDP (Direct Stream Shortpath) ⚡";
+                    sb.AppendLine("\nUDP transport observed in recent Direct Stream activity.");
                 }
             }
             else if (udpFailed)
@@ -6700,13 +6700,13 @@ partial class Program
                 result.ResultValue = "UDP failure recorded (possible TCP fallback)";
                 sb.AppendLine("⚠ A recent UDP attempt failed. Check the current transport in Windows App.");
                 sb.AppendLine();
-                sb.AppendLine("W365 supports three RDP connectivity methods:");
+                sb.AppendLine("W365 supports three Direct Stream connectivity methods:");
                 sb.AppendLine("  1. TCP Reverse Connect (443) — always used initially");
                 sb.AppendLine("  2. Relayed UDP via TURN (3478) — higher reliability, works on any NAT");
                 sb.AppendLine("  3. Direct UDP via STUN — best-effort, may fail on symmetric NAT");
                 sb.AppendLine();
                 sb.AppendLine("Ensure UDP 3478 to 51.5.0.0/16 is allowed outbound and bypasses VPN/SWG.");
-                result.RemediationText = "UDP-based RDP Shortpath failed. Ensure UDP 3478 outbound to 51.5.0.0/16 is allowed and bypasses VPN/SWG.";
+                result.RemediationText = "UDP-based Direct Stream Shortpath failed. Ensure UDP 3478 outbound to 51.5.0.0/16 is allowed and bypasses VPN/SWG.";
                 result.RemediationUrl = "https://learn.microsoft.com/windows-365/enterprise/understanding-remote-desktop-protocol-traffic";
             }
             else if (hasConnection && !string.IsNullOrEmpty(protocol))
@@ -6720,14 +6720,14 @@ partial class Program
                 {
                     result.Status = "Skipped";
                     result.ResultValue = "No recent connection detected";
-                    sb.AppendLine("No RDP connection events found in the last 24 hours.");
+                    sb.AppendLine("No Direct Stream connection events found in the last 24 hours.");
                     sb.AppendLine("Connect to your Cloud PC and re-run to detect transport.");
                 }
                 else
                 {
                     result.Status = "Info";
                     result.ResultValue = "Connection detected — transport undetermined";
-                    sb.AppendLine("ℹ RDP connection found but transport type could not be determined.");
+                    sb.AppendLine("ℹ Direct Stream connection found but transport type could not be determined.");
                     sb.AppendLine("  Re-run while actively connected for more detailed results.");
                 }
             }
@@ -6788,9 +6788,9 @@ partial class Program
             {
                 sb.AppendLine($"✓ STUN response in {rttMs:F0}ms");
                 sb.AppendLine();
-                sb.AppendLine("✓ UDP connectivity confirmed. RDP Shortpath should be available.");
+                sb.AppendLine("✓ UDP connectivity confirmed. Direct Stream Shortpath should be available.");
                 sb.AppendLine();
-                sb.AppendLine("RDP Shortpath modes:");
+                sb.AppendLine("Direct Stream Shortpath modes:");
                 sb.AppendLine("  • STUN (direct): Client ↔ Cloud PC via UDP hole-punching");
                 sb.AppendLine("  • TURN (relayed): Client ↔ TURN relay ↔ Cloud PC");
 
@@ -6800,7 +6800,7 @@ partial class Program
             else
             {
                 sb.AppendLine($"✗ UDP connectivity to STUN server timed out after {maxAttempts} attempts (3s each).");
-                sb.AppendLine("  RDP Shortpath will NOT be available — connections will use TCP.");
+                sb.AppendLine("  Direct Stream Shortpath will NOT be available — connections will use TCP.");
                 sb.AppendLine();
                 sb.AppendLine("Common causes:");
                 sb.AppendLine("  • Firewall blocking outbound UDP 3478");
@@ -6808,7 +6808,7 @@ partial class Program
                 sb.AppendLine("  • Corporate SWG blocking non-HTTP traffic");
 
                 result.Status = "Warning";
-                result.ResultValue = "UDP blocked — RDP Shortpath unavailable";
+                result.ResultValue = "UDP blocked — Direct Stream Shortpath unavailable";
                 result.RemediationText = "UDP 3478 outbound is blocked. Allow UDP 3478 outbound to Microsoft TURN relay servers.";
                 result.RemediationUrl = "https://learn.microsoft.com/azure/virtual-desktop/rdp-shortpath?tabs=managed-networks";
             }
@@ -6898,7 +6898,7 @@ partial class Program
                 var gw = await GetValidatedGateway();
                 if (gw == null)
                 {
-                    sb.AppendLine("✗ No RD Gateway endpoint found within W365 IP ranges.");
+                    sb.AppendLine("✗ No Direct Stream Gateway endpoint found within W365 IP ranges.");
                     sb.AppendLine("Expected ranges: 40.64.144.0/20, 51.5.0.0/16");
                     result.Status = "Skipped";
                     result.ResultValue = "No W365 gateway endpoint available";
@@ -6906,7 +6906,7 @@ partial class Program
                 else
                 {
                     var (hostname, port, ip) = gw.Value;
-                    sb.AppendLine("Source: TCP connect probes to RD Gateway (path proxy — not actual session RTT).");
+                    sb.AppendLine("Source: TCP connect probes to Direct Stream Gateway (path proxy — not actual session RTT).");
                     sb.AppendLine("For true session round-trip latency, run this tool inside the Cloud PC.");
                     sb.AppendLine($"Endpoint: {hostname}:{port}");
                     sb.AppendLine($"Resolved IP: {ip} (✓ within W365 range)");
@@ -6946,7 +6946,7 @@ partial class Program
                         result.ResultValue = $"{avg:F0}ms (TCP path proxy)";
                         result.Status = avg < 100 ? "Passed" : avg < 200 ? "Warning" : "Failed";
                         if (avg >= 100)
-                            result.RemediationText = $"TCP-handshake RTT to gateway is {avg:F0}ms. This is a path-quality proxy; actual RDP session RTT may differ. Check for proxy/VPN adding latency.";
+                            result.RemediationText = $"TCP-handshake RTT to gateway is {avg:F0}ms. This is a path-quality proxy; actual Direct Stream session RTT may differ. Check for proxy/VPN adding latency.";
                     }
                 }
             }
@@ -7103,7 +7103,7 @@ partial class Program
 
             if (gw == null)
             {
-                sb.AppendLine("✗ No RD Gateway endpoint found within W365 IP ranges.");
+                sb.AppendLine("✗ No Direct Stream Gateway endpoint found within W365 IP ranges.");
                 sb.AppendLine("Expected ranges: 40.64.144.0/20, 51.5.0.0/16");
                 sb.AppendLine("Connect to your Cloud PC at least once so gateway can be discovered.");
                 result.Status = "Skipped";
@@ -7113,7 +7113,7 @@ partial class Program
             }
 
             var (hostname, port, ip) = gw.Value;
-            sb.AppendLine("Source: TCP connect probes to RD Gateway (path proxy — not actual session jitter).");
+            sb.AppendLine("Source: TCP connect probes to Direct Stream Gateway (path proxy — not actual session jitter).");
             sb.AppendLine("For true session UDP jitter, run this tool inside the Cloud PC.");
             sb.AppendLine($"Endpoint: {hostname}:{port}");
             sb.AppendLine($"Resolved IP: {ip} (✓ within W365 range)");
@@ -7193,7 +7193,7 @@ partial class Program
                 result.Status = "Failed";
                 result.ResultValue = $"{jitter:F1}ms jitter (poor)";
                 sb.AppendLine("✗ Jitter is very high (>60ms). This will significantly impact user experience.");
-                result.RemediationText = "Network jitter is very high. Try: wired ethernet, disable VPN for RDP, check for bandwidth contention.";
+                result.RemediationText = "Network jitter is very high. Try: wired ethernet, disable VPN for Direct Stream, check for bandwidth contention.";
             }
 
             result.DetailedInfo = sb.ToString().Trim();
@@ -7286,14 +7286,14 @@ partial class Program
                 // A network with packet loss on the RDP UDP stream but stable TCP handshakes
                 // would still report 0% here. Run inside the Cloud PC for true frame stats.
                 sb.AppendLine("Source: TCP connect handshake stability (from physical device).");
-                sb.AppendLine("This measures path-stability via TCP handshakes; it is NOT a measurement of RDP UDP frame loss.");
+                sb.AppendLine("This measures path-stability via TCP handshakes; it is NOT a measurement of Direct Stream UDP frame loss.");
                 sb.AppendLine("For per-frame drop analysis, run this tool inside the Cloud PC.");
                 sb.AppendLine();
 
                 var gw = await GetValidatedGateway();
                 if (gw == null)
                 {
-                    sb.AppendLine("✗ No RD Gateway endpoint found within W365 IP ranges.");
+                    sb.AppendLine("✗ No Direct Stream Gateway endpoint found within W365 IP ranges.");
                     result.Status = "Skipped";
                     result.ResultValue = "No W365 gateway endpoint available";
                 }
@@ -7327,8 +7327,8 @@ partial class Program
 
                     if (failure == 0) { result.Status = "Passed"; result.ResultValue = "TCP path stable (60/60 handshakes)"; }
                     else if (lossRate < 5) { result.Status = "Passed"; result.ResultValue = $"{lossRate:F1}% TCP handshake failures"; }
-                    else if (lossRate < 15) { result.Status = "Warning"; result.ResultValue = $"{lossRate:F0}% TCP handshake failures"; result.RemediationText = "Some TCP handshakes to the gateway failed. This is a path-stability proxy — actual RDP UDP frame loss may differ. Check network stability."; }
-                    else { result.Status = "Failed"; result.ResultValue = $"{lossRate:F0}% TCP handshake failures (significant)"; result.RemediationText = "High TCP connection failure rate. Path to gateway is unstable; this strongly suggests RDP UDP frame loss as well."; }
+                    else if (lossRate < 15) { result.Status = "Warning"; result.ResultValue = $"{lossRate:F0}% TCP handshake failures"; result.RemediationText = "Some TCP handshakes to the gateway failed. This is a path-stability proxy — actual Direct Stream UDP frame loss may differ. Check network stability."; }
+                    else { result.Status = "Failed"; result.ResultValue = $"{lossRate:F0}% TCP handshake failures (significant)"; result.RemediationText = "High TCP connection failure rate. Path to gateway is unstable; this strongly suggests Direct Stream UDP frame loss as well."; }
                 }
             }
 
@@ -7488,20 +7488,20 @@ partial class Program
     // Inspection adds jitter, latency, reduces throughput, and provides no security benefit.
     static async Task<TestResult> RunCloudTlsInspection()
     {
-        var result = new TestResult { Id = "25", Name = "RDP TLS Inspection", Category = "cloud" };
+        var result = new TestResult { Id = "25", Name = "Direct Stream TLS Inspection", Category = "cloud" };
         try
         {
             var sb = new StringBuilder();
-            sb.AppendLine("Checking TLS certificate chains on W365 RDP endpoints for signs of interception.");
-            sb.AppendLine("Per Microsoft: \"Inspection of RDP traffic is not supported. Disable TLS inspection");
-            sb.AppendLine("for all required endpoints.\" RDP uses nested encryption — inspecting the outer");
+            sb.AppendLine("Checking TLS certificate chains on W365 Direct Stream endpoints for signs of interception.");
+            sb.AppendLine("Microsoft does not support TLS inspection of Direct Stream traffic.");
+            sb.AppendLine("Direct Stream uses nested encryption — inspecting the outer");
             sb.AppendLine("TLS layer provides no security benefit but degrades performance.");
             sb.AppendLine();
 
             var endpoints = new (string host, int port, string desc)[]
             {
-                ("afdfp-rdgateway-r1.wvd.microsoft.com", 443, "RDP Gateway (TCP Reverse Connect, 40.64.144.0/20)"),
-                ("rdweb.wvd.microsoft.com", 443, "RDP Web (Connection Broker)"),
+                ("afdfp-rdgateway-r1.wvd.microsoft.com", 443, "Direct Stream Gateway (TCP Reverse Connect, 40.64.144.0/20)"),
+                ("rdweb.wvd.microsoft.com", 443, "RD Web (Connection Broker)"),
             };
 
             bool anyIntercepted = false;
@@ -7553,7 +7553,7 @@ partial class Program
                     if (intercepted)
                     {
                         sb.AppendLine($"  ✗ TLS INSPECTION DETECTED — certificate is NOT from Microsoft/DigiCert.");
-                        sb.AppendLine($"    A proxy, firewall, or SWG is intercepting RDP traffic.");
+                        sb.AppendLine($"    A proxy, firewall, or SWG is intercepting Direct Stream traffic.");
                         sb.AppendLine($"    This adds latency, jitter, and reduces throughput with no security benefit.");
                     }
                     else
@@ -7571,10 +7571,10 @@ partial class Program
             if (anyIntercepted)
             {
                 result.Status = "Failed";
-                result.ResultValue = "TLS inspection detected on RDP gateway";
-                result.RemediationText = "TLS inspection of RDP traffic is not supported by Microsoft. " +
+                result.ResultValue = "TLS inspection detected on Direct Stream gateway";
+                result.RemediationText = "TLS inspection of Direct Stream traffic is not supported by Microsoft. " +
                     "Disable TLS inspection for 40.64.144.0/20 (TCP/443) and 51.5.0.0/16 (UDP/3478). " +
-                    "RDP uses nested encryption — the inner session is already TLS 1.3 encrypted."; // DevSkim: ignore DS440001 - documentation string, not protocol configuration
+                    "Direct Stream uses nested encryption — the inner session is already TLS 1.3 encrypted."; // DevSkim: ignore DS440001 - documentation string, not protocol configuration
                 result.RemediationUrl = "https://learn.microsoft.com/windows-365/enterprise/optimization-of-rdp#1-disabling-tls-inspection";
             }
             else if (checked_ == 0)
@@ -7600,11 +7600,11 @@ partial class Program
     // Backhauling through a corporate network or distant proxy adds latency.
     static async Task<TestResult> RunCloudLocalEgress()
     {
-        var result = new TestResult { Id = "27", Name = "RDP Local Egress", Category = "cloud" };
+        var result = new TestResult { Id = "27", Name = "Direct Stream Local Egress", Category = "cloud" };
         try
         {
             var sb = new StringBuilder();
-            sb.AppendLine("Validates that RDP traffic egresses locally to the nearest W365 gateway.");
+            sb.AppendLine("Validates that Direct Stream traffic egresses locally to the nearest W365 gateway.");
             sb.AppendLine("Per Microsoft: \"Local breakout to the internet as close as possible to the");
             sb.AppendLine("user prevents traffic from backhauling through corporate networks, VPNs, SWGs.\"");
             sb.AppendLine();
@@ -7646,7 +7646,7 @@ partial class Program
             if (gw != null)
             {
                 var (hostname, port, ip) = gw.Value;
-                sb.AppendLine($"── RDP Gateway (TCP Reverse Connect) ──");
+                sb.AppendLine($"── Direct Stream Gateway (TCP Reverse Connect) ──");
                 sb.AppendLine($"Host: {hostname}");
                 sb.AppendLine($"IP:   {ip}");
 
@@ -7745,7 +7745,7 @@ partial class Program
 
             // Check TURN relay location
             sb.AppendLine();
-            sb.AppendLine("── TURN Relay (UDP RDP Shortpath) ──");
+            sb.AppendLine("── TURN Relay (UDP Direct Stream Shortpath) ──");
             try
             {
                 var turnHost = "world.relay.avd.microsoft.com";
@@ -7773,7 +7773,7 @@ partial class Program
                                 sb.AppendLine($"Distance from egress: {FormatDistance(distKm)}");
 
                                 if (distKm > 1500)
-                                    sb.AppendLine("ℹ DNS-resolved TURN relay is far — indicates non-local DNS resolvers. The actual session TURN relay is assigned by the RDP gateway via CRLB anycast and is not affected.");
+                                    sb.AppendLine("ℹ DNS-resolved TURN relay is far — indicates non-local DNS resolvers. The actual session TURN relay is assigned by the Direct Stream gateway via CRLB anycast and is not affected.");
                                 else
                                     sb.AppendLine("✓ DNS-resolved TURN relay is near your location.");
                             }
@@ -7798,7 +7798,7 @@ partial class Program
             {
                 result.Status = "Warning";
                 result.ResultValue = "Traffic may not be egressing locally";
-                result.RemediationText = "RDP gateway traffic appears to be backhauling through a remote network. " +
+                result.RemediationText = "Direct Stream gateway traffic appears to be backhauling through a remote network. " +
                     "Ensure local internet breakout for 40.64.144.0/20 (TCP/443). " +
                     "The TURN relay (51.5.0.0/16, UDP/3478) is assigned by the gateway via CRLB anycast and is not affected by client DNS or egress location.";
                 result.RemediationUrl = "https://learn.microsoft.com/windows-365/enterprise/optimization-of-rdp#3-local-network-egress";
@@ -8003,9 +8003,9 @@ partial class Program
 
             var sb = new StringBuilder();
             if (!string.IsNullOrEmpty(gwHost))
-                sb.AppendLine($"Discovered RDP gateway: {gwHost}\n");
+                sb.AppendLine($"Discovered Direct Stream gateway: {gwHost}\n");
             else
-                sb.AppendLine("⚠ Could not discover RDP gateway from AFD — checking rdweb only\n");
+                sb.AppendLine("⚠ Could not discover Direct Stream gateway from AFD — checking rdweb only\n");
 
             int passed = 0;
             var issues = new List<string>();
@@ -8293,7 +8293,7 @@ partial class Program
             sb.AppendLine();
 
             // ── Part 2: Actual RDP Gateway (unicast — CAN geolocate, FQDN has region) ──
-            sb.AppendLine("═══ Actual RDP Gateway (Unicast) ═══");
+            sb.AppendLine("═══ Actual Direct Stream Gateway (Unicast) ═══");
             string gatewayDisplayRegion = null; // for summary line
             if (!string.IsNullOrEmpty(discoveredGateway))
             {
@@ -8425,8 +8425,8 @@ partial class Program
             }
             else
             {
-                sb.AppendLine("  Could not discover RDP gateway from AFD Set-Cookie header");
-                issues.Add("RDP gateway discovery failed");
+                sb.AppendLine("  Could not discover Direct Stream gateway from AFD Set-Cookie header");
+                issues.Add("Direct Stream gateway discovery failed");
             }
 
             // Build summary
@@ -9282,7 +9282,7 @@ partial class Program
             // Source: https://learn.microsoft.com/azure/virtual-desktop/required-fqdn-endpoint#session-host-virtual-machines
             // TCP 443 — Core service traffic
             endpoints.Add(("login.microsoftonline.com", 443, "Authentication to Microsoft Online Services", requiredGroup));
-            endpoints.Add(("rdweb.wvd.microsoft.com", 443, "Service traffic / TCP RDP", requiredGroup));
+            endpoints.Add(("rdweb.wvd.microsoft.com", 443, "Service traffic / TCP Direct Stream", requiredGroup));
             endpoints.Add(("catalogartifact.azureedge.net", 443, "Azure Marketplace", requiredGroup));
             endpoints.Add(("gcs.prod.monitoring.core.windows.net", 443, "Agent monitoring", requiredGroup));
             endpoints.Add(("mrsglobalsteus2prod.blob.core.windows.net", 443, "Agent/SXS stack updates", requiredGroup));
@@ -9815,7 +9815,7 @@ partial class Program
                     {
                         legacyListenerEnabled = true;
                         sb.AppendLine("  fUseUDPPortRedirector = 1 (legacy listener ENABLED)");
-                        info.Add("RDP Shortpath for managed networks (legacy UDP 3390 listener) enabled — optional, only used on managed/private networks");
+                        info.Add("Direct Stream Shortpath for managed networks (legacy UDP 3390 listener) enabled — optional, only used on managed/private networks");
                     }
                     else
                     {
@@ -9832,7 +9832,7 @@ partial class Program
                     }
                     else if (legacyListenerEnabled)
                     {
-                        sb.AppendLine($"  UdpRedirectorPort = 3390 (default — RDP Shortpath for managed networks; optional, only used on managed/private networks)");
+                        sb.AppendLine($"  UdpRedirectorPort = 3390 (default — Direct Stream Shortpath for managed networks; optional, only used on managed/private networks)");
                     }
 
                     // ICE candidate disabling check
@@ -10245,7 +10245,7 @@ partial class Program
                 {
                     anomalies.Add("jitter");
                     events.Add(new WatchEvent { ElapsedSeconds = Math.Round(elapsed, 1), Timestamp = ts, Kind = "anomaly", Severity = jitter.Value > 50 ? "critical" : "warning", Track = "jitter",
-                        Message = $"UDP jitter {jitter.Value:F0}ms to TURN relay — RDP Shortpath quality degraded." });
+                        Message = $"UDP jitter {jitter.Value:F0}ms to TURN relay — Direct Stream Shortpath quality degraded." });
                 }
 
                 if (loss.HasValue && loss.Value > 2)
@@ -10300,7 +10300,7 @@ partial class Program
                     {
                         ElapsedSeconds = Math.Round(elapsed, 1), Timestamp = ts, Kind = "context", Severity = "info", Track = "route",
                         Message = $"Local routes: TCP {currentPath.Gateway?.Kind ?? "unknown"}, UDP {currentPath.Relay?.Kind ?? "unknown"}. " +
-                            $"Live RDP client sockets: {(socketSummary.Length == 0 ? "none observed" : socketSummary)}"
+                            $"Live Direct Stream client sockets: {(socketSummary.Length == 0 ? "none observed" : socketSummary)}"
                     });
                 }
                 previousSockets = socketSummary;

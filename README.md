@@ -41,9 +41,9 @@ as a learned pool: normal rotation within that pool is informational, while an
 egress change accompanied by a W365 route or local network environment change
 remains a warning. Client mode continues to warn on every egress-IP change.
 
-## RDP routing evidence
+## Direct Stream routing evidence
 
-Scanner 1.16 reports the **Initial connection** (gateway TCP 443) and **Session relay** (TURN UDP 3478) separately for the user's device and the remote host. Expand **Technical details** to see the tested address, response time, Windows routes, selected adapters and running software. Session Watch records endpoint routes and, on clients, established IPv4 gateway sockets and connections to recognised local agents. A client connection to a proxy is not proof of what that proxy forwarded.
+The scanner reports the **Gateway connection** (TCP 443) and **TURN connection** (UDP 3478) separately for the user's device and the remote host. Expand **Technical details** to see the tested address, response time, Windows routes, selected adapters and running software. Session Watch records endpoint routes and, on clients, established IPv4 gateway sockets and connections to recognised local agents. A client connection to a proxy is not proof of what that proxy forwarded.
 
 - **VPN adapter match** means a live socket's local address matched an adapter identified by name, description or PPP type. It does not prove where that adapter sends traffic.
 - **Confirmed proxy** means the proxy accepted the scanner's HTTP CONNECT request. The scanner also reports the user proxy/PAC decision, static WinHTTP settings and its own proxy selection separately. A service or Windows App can use different settings.
@@ -180,5 +180,5 @@ dotnet publish src/W365LocalScanner/W365LocalScanner.csproj -c Release -r win-x6
 
 - [Windows 365 Network Requirements](https://learn.microsoft.com/windows-365/enterprise/requirements-network)
 - [AVD Required URLs](https://learn.microsoft.com/azure/virtual-desktop/required-fqdn-endpoint)
-- [RDP Shortpath](https://learn.microsoft.com/azure/virtual-desktop/rdp-shortpath)
+- [Direct Stream Shortpath](https://learn.microsoft.com/azure/virtual-desktop/rdp-shortpath)
 - [Teams on AVD](https://learn.microsoft.com/azure/virtual-desktop/teams-on-avd)

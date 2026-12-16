@@ -465,7 +465,7 @@ function runAnalysisEngine(results) {
             : '';
         findings.push(finding(SEV.INFO, 'Satellite / in-flight internet detected',
             `ISP identified as ${ispName}. Satellite and in-flight connections have inherent characteristics — high base latency (typically 500–700 ms RTT), symmetric NAT, and variable jitter — that are not network faults.${distSentence}${splitSentence}`,
-            'For best Cloud PC experience on satellite/aircraft WiFi: ensure UDP 3478 is open for TURN relay fallback, avoid bandwidth-heavy background apps, and expect occasional freezes during turbulence/handover. TCP-based sessions (via RD Gateway) stay connected even when UDP/STUN fails.'));
+            'For best Cloud PC experience on satellite/aircraft WiFi: ensure UDP 3478 is open for TURN relay fallback, avoid bandwidth-heavy background apps, and expect occasional freezes during turbulence/handover. TCP-based sessions (via Direct Stream Gateway) stay connected even when UDP/STUN fails.'));
 
         // Satellite-aware metric context. On a satellite/in-flight uplink a high
         // TURN RTT and a modest/variable throughput are EXPECTED — the dedicated
@@ -478,7 +478,7 @@ function runAnalysisEngine(results) {
             const turnRtt = parseMs(satTurn.resultValue);
             if (!isNaN(turnRtt) && turnRtt >= 400) {
                 findings.push(finding(SEV.INFO, 'TURN relay latency is high — expected on satellite',
-                    `The TURN relay (UDP 3478) responded in ${Math.round(turnRtt)} ms. On a satellite/in-flight link this is the inherent propagation delay (geostationary hops add ~500–600 ms round-trip), not a relay fault — UDP 3478 reachability itself passed. RDP Shortpath will still prefer this UDP path over TCP because it absorbs jitter better.`,
+                    `The TURN relay (UDP 3478) responded in ${Math.round(turnRtt)} ms. On a satellite/in-flight link this is the inherent propagation delay (geostationary hops add ~500–600 ms round-trip), not a relay fault — UDP 3478 reachability itself passed. Direct Stream Shortpath will still prefer this UDP path over TCP because it absorbs jitter better.`,
                     'No action — this latency is a property of the satellite link, not your configuration. It will drop back to normal on a terrestrial connection.'));
             }
         }
@@ -512,9 +512,9 @@ function runAnalysisEngine(results) {
             : 'No local VPN adapter could be inspected (run the Local Scanner to confirm). If this device has no VPN client of its own, the tunnelling is happening on an upstream device.';
         findings.push(finding(SEV.WARNING, 'Upstream / router-level tunnel — remote egress detected',
             `Your traffic exits the internet ${distStr} from your physical location${ispStr}, but no VPN adapter is present on this PC. ${ambiguity} ` +
-            'This is the signature of a router-level VPN (for example a travel router running WireGuard) or ISP backhaul: Windows 365 / RDP traffic is hairpinned through that remote site, adding round-trip latency to every packet. ' +
+            'This is the signature of a router-level VPN (for example a travel router running WireGuard) or ISP backhaul: Windows 365 / Direct Stream traffic is hairpinned through that remote site, adding round-trip latency to every packet. ' +
             'Because Azure Front Door selects the edge nearest your EGRESS (not your physical location), this also steers the AFD edge — and the AFD-selected RD gateway region — to the remote egress, so both appear far from you and the overall path is suboptimal. Fixing the egress restores a local AFD edge and gateway.',
-            'Split-tunnel Windows 365 at the upstream device so RDP egresses locally: exclude the W365 ranges (40.64.144.0/20 TCP/443 and 51.5.0.0/16 UDP/3478) and FQDNs (*.wvd.microsoft.com, *.infra.windows365.microsoft.com, turn.azure.com) from the router/VPN tunnel — or disable the tunnel for the Cloud PC session.'));
+            'Split-tunnel Windows 365 at the upstream device so Direct Stream egresses locally: exclude the W365 ranges (40.64.144.0/20 TCP/443 and 51.5.0.0/16 UDP/3478) and FQDNs (*.wvd.microsoft.com, *.infra.windows365.microsoft.com, turn.azure.com) from the router/VPN tunnel — or disable the tunnel for the Cloud PC session.'));
     }
 
     // ── 1. WiFi signal ──
@@ -603,7 +603,7 @@ function runAnalysisEngine(results) {
     if (tls && tls.status !== 'Passed' && tls.status !== 'Skipped') {
         findings.push(finding(SEV.CRITICAL, 'TLS inspection detected',
             `A TLS-intercepting proxy (SSL inspection / MITM) is modifying the certificate chain for Windows 365 gateway connections. ${tls.resultValue}`,
-            'Windows 365 RDP traffic must not be TLS-inspected. Add *.wvd.microsoft.com, *.infra.windows365.microsoft.com, and turn.azure.com to your proxy\'s SSL bypass list. See https://learn.microsoft.com/windows-365/enterprise/requirements-network'));
+            'Windows 365 Direct Stream traffic must not be TLS-inspected. Add *.wvd.microsoft.com, *.infra.windows365.microsoft.com, and turn.azure.com to your proxy\'s SSL bypass list. See https://learn.microsoft.com/windows-365/enterprise/requirements-network'));
     }
     const tlsUdp = r('L-UDP-06');
     if (tlsUdp && tlsUdp.status !== 'Passed' && tlsUdp.status !== 'Skipped') {
@@ -613,8 +613,8 @@ function runAnalysisEngine(results) {
     }
     const tlsRdp = r('25');
     if (tlsRdp && tlsRdp.status !== 'Passed' && tlsRdp.status !== 'Skipped') {
-        findings.push(finding(SEV.CRITICAL, 'TLS inspection on live RDP session',
-            `Active RDP session traffic is being TLS-intercepted. ${tlsRdp.resultValue}`,
+        findings.push(finding(SEV.CRITICAL, 'TLS inspection on live Direct Stream session',
+            `Active Direct Stream session traffic is being TLS-intercepted. ${tlsRdp.resultValue}`,
             'This will cause disconnects and session instability. Exempt all Windows 365 FQDNs from SSL inspection immediately.'));
     }
 
@@ -652,7 +652,7 @@ function runAnalysisEngine(results) {
         findings.push(finding(vpnPerf.status === 'Failed' ? SEV.CRITICAL : SEV.WARNING,
             'VPN is degrading session performance',
             vpnPerf.resultValue,
-            'VPN routing is adding measurable latency to the RDP session. Enable split tunnelling for W365 traffic or disconnect the VPN during Cloud PC use.'));
+            'VPN routing is adding measurable latency to the Direct Stream session. Enable split tunnelling for W365 traffic or disconnect the VPN during Cloud PC use.'));
     }
 
     // ── 8. Proxy / SWG detection from DNS routing ──
@@ -665,10 +665,10 @@ function runAnalysisEngine(results) {
         const swgNames = ['zscaler', 'netskope', 'globalsecureaccess', 'cloudflare-gateway', 'menlo'];
         const detectedSwg = swgNames.find(s => detail.includes(s));
         const alreadyHandled = findings.some(f =>
-            /carrying Windows 365 RDP traffic|correctly split-tunnelled|split tunnelling not confirmed/i.test(f.title));
+            /carrying Windows 365 (?:Direct Stream|RDP) traffic|correctly split-tunnelled|split tunnelling not confirmed/i.test(f.title));
         if (detectedSwg && !alreadyHandled) {
             findings.push(finding(SEV.INFO, `Secure Web Gateway detected (${detectedSwg})`,
-                'A SWG vendor name appears in DNS resolution chains for Windows 365 endpoints. The route-table check (L-TCP-07) did not produce a definitive verdict on whether RDP traffic transits the SWG.',
+                'A SWG vendor name appears in DNS resolution chains for Windows 365 endpoints. The route-table check (L-TCP-07) did not produce a definitive verdict on whether Direct Stream traffic transits the SWG.',
                 'Verify L-TCP-07 details and confirm Windows 365 endpoints are in the SWG bypass/direct policy.'));
         }
         // Private Link
@@ -686,7 +686,7 @@ function runAnalysisEngine(results) {
         if (val.includes('multiple egress paths') || val.includes('split egress')) {
             findings.push(finding(SEV.INFO, 'Multiple network egress paths (SWG/ZTNA)',
                 'A Secure Web Gateway / ZTNA agent (e.g. Microsoft Global Secure Access) is forwarding some Azure traffic through its tunnel while W365 traffic egresses directly via the ISP. The two STUN servers returned different reflexive IPs because they reached the internet via two different paths — this is NOT Symmetric NAT.',
-                'No action required. The W365 TURN/RDP ranges are correctly excluded from the SWG forwarding profile (best practice). TURN reachability (L-UDP-03) confirms the UDP path is healthy.'));
+                'No action required. The W365 TURN/Direct Stream ranges are correctly excluded from the SWG forwarding profile (best practice). TURN reachability (L-UDP-03) confirms the UDP path is healthy.'));
         } else if (val.includes('symmetric')) {
             findings.push(finding(SEV.INFO, 'Symmetric NAT (Standard Enterprise Security)',
                 'Your network uses Symmetric NAT, which is typical for enterprise environments and provides strong security. Windows 365 will use TURN relay for reliable UDP connectivity.',
@@ -711,8 +711,8 @@ function runAnalysisEngine(results) {
     const turnUnreachable = turn && (turn.status === 'Failed' || turn.status === 'Error' ||
         (turn.status === 'Warning' && /unreachable|timed out|timeout|blocked/i.test(turn.resultValue || '')));
     if (turnUnreachable) {
-        findings.push(finding(SEV.CRITICAL, 'RDP Shortpath unavailable — UDP 3478 blocked',
-            `TURN relay on UDP 3478 did not respond, so RDP Shortpath (the low-latency UDP transport) cannot be established. RDP will fall back to TCP over the gateway, so a session can still be made — but the experience is significantly degraded: higher latency, poor resilience to packet loss, and choppy video/scrolling. For a good W365 experience this must be fixed. ${turn.resultValue}`,
+        findings.push(finding(SEV.CRITICAL, 'Direct Stream Shortpath unavailable — UDP 3478 blocked',
+            `TURN relay on UDP 3478 did not respond, so Direct Stream Shortpath (the low-latency UDP transport) cannot be established. Direct Stream will fall back to TCP over the gateway, so a session can still be made — but the experience is significantly degraded: higher latency, poor resilience to packet loss, and choppy video/scrolling. For a good W365 experience this must be fixed. ${turn.resultValue}`,
             'Allow outbound UDP 3478 to turn.azure.com / the AVD TURN range (51.5.0.0/16) through all firewalls and network security appliances.'));
     }
 
@@ -831,7 +831,7 @@ function runAnalysisEngine(results) {
                 if (networkReasons.length > 0) evidence.push(`ClientActiveX Reason=${networkReasons.join(',')} (network-related)`);
                 if (reconnectStarts >= 4) evidence.push(`${reconnectStarts} reconnect attempts in the captured log window`);
                 findings.push(finding(SEV.WARNING, 'Network-level session disconnects detected',
-                    `Evidence: ${evidence.join('; ')}. RDP event logs indicate the session has been dropped by the network, not by the user or server.`,
+                    `Evidence: ${evidence.join('; ')}. Direct Stream event logs indicate the session has been dropped by the network, not by the user or server.`,
                     'Check WiFi stability, VPN keepalive settings, and idle-timeout policies. RdpCoreTS code 16644 indicates transport timeout; 4616 indicates network-level disconnect.'));
             }
         }
@@ -851,9 +851,9 @@ function runAnalysisEngine(results) {
     const rdpRoute = r('26');
     if (!paths.length && ['Warning', 'Failed'].includes(rdpRoute?.status)) {
         findings.push(finding(rdpRoute.status === 'Failed' ? SEV.CRITICAL : SEV.WARNING,
-            'RDP traffic not routing optimally',
+            'Direct Stream traffic not routing optimally',
             rdpRoute.resultValue,
-            'Verify split tunnelling is configured for W365 endpoints. Check if a proxy is intercepting RDP WebSocket traffic.'));
+            'Verify split tunnelling is configured for W365 endpoints. Check if a proxy is intercepting Direct Stream WebSocket traffic.'));
     }
 
     // ── 17. Egress analysis (Test 27) ──
@@ -883,7 +883,7 @@ function runAnalysisEngine(results) {
             if (isReallyNonLocal) {
                 findings.push(finding(egress.status === 'Failed' ? SEV.CRITICAL : SEV.WARNING,
                     'Non-local egress detected',
-                    `RDP traffic appears to be backhauling: ${egress.resultValue}`,
+                    `Direct Stream traffic appears to be backhauling: ${egress.resultValue}`,
                     'Configure split tunnelling so W365 traffic exits directly from the user\'s local internet connection.'));
             } else if (isLocalGw && isConstrainedLink) {
                 findings.push(finding(SEV.WARNING, 'Constrained access network',
@@ -899,7 +899,7 @@ function runAnalysisEngine(results) {
                 // Original generic fallback for builds that don't emit the geo markers.
                 findings.push(finding(egress.status === 'Failed' ? SEV.CRITICAL : SEV.WARNING,
                     'Non-local egress detected',
-                    `RDP traffic is not egressing locally: ${egress.resultValue}`,
+                    `Direct Stream traffic is not egressing locally: ${egress.resultValue}`,
                     'Configure split tunnelling so W365 traffic exits directly from the user\'s local internet connection.'));
             }
         }
@@ -946,7 +946,7 @@ function runAnalysisEngine(results) {
     const activeSession = r('17');
     if (activeSession && activeSession.status === 'Warning') {
         findings.push(finding(SEV.INFO, 'No active Cloud PC session detected',
-            'Live connection diagnostics (latency, jitter, packet loss) require an active RDP session. Those tests were skipped.',
+            'Live connection diagnostics (latency, jitter, packet loss) require an active Direct Stream session. Those tests were skipped.',
             'Connect to your Cloud PC via the Windows 365 app or windows365.microsoft.com, then re-run the scan for full analysis.'));
     }
 
@@ -970,7 +970,7 @@ function runAnalysisEngine(results) {
     // ── 24. RDP Group Policy restrictions ──
     const gpo = r('L-LE-11');
     if (gpo && gpo.status === 'Warning') {
-        findings.push(finding(SEV.WARNING, 'Restrictive RDP Group Policy detected',
+        findings.push(finding(SEV.WARNING, 'Restrictive Direct Stream Group Policy detected',
             gpo.resultValue,
             gpo.remediationText || 'Review Terminal Services group policies. Ensure UDP transport is not disabled.'));
     }
@@ -991,8 +991,8 @@ function runAnalysisEngine(results) {
     const cpcTls = r('C-TCP-06');
     if (cpcTls && (cpcTls.status === 'Warning' || cpcTls.status === 'Failed')) {
         findings.push(finding(SEV.WARNING, 'TLS inspection on Cloud PC',
-            'TLS interception detected on the Cloud PC outbound path. This is not supported for RDP connections and degrades performance.',
-            'Exempt RDP gateway traffic (*.wvd.microsoft.com) from TLS inspection on any proxy/SWG configured on the Cloud PC.'));
+            'TLS interception detected on the Cloud PC outbound path. This is not supported for Direct Stream connections and degrades performance.',
+            'Exempt Direct Stream gateway traffic (*.wvd.microsoft.com) from TLS inspection on any proxy/SWG configured on the Cloud PC.'));
     }
 
     // CPC-4: DNS hijacking on Cloud PC
@@ -1057,7 +1057,7 @@ function runAnalysisEngine(results) {
         && /⚠\s*Gateway is far/i.test(egressDetail);
     if (!isNaN(sessionAvg) && sessionAvg > THRESHOLDS.sessionLatency.warning && egressIsGeoBackhaul) {
         findings.push(finding(SEV.CRITICAL, 'High latency due to non-local egress',
-            `Session latency is ${sessionAvg.toFixed(0)} ms and RDP traffic is backhauling through a remote gateway. The indirect routing path is adding significant delay.`,
+            `Session latency is ${sessionAvg.toFixed(0)} ms and Direct Stream traffic is backhauling through a remote gateway. The indirect routing path is adding significant delay.`,
             'Configure split tunnelling so W365 traffic exits directly from the user\'s local internet connection.'));
     }
 
@@ -1117,7 +1117,7 @@ function runAnalysisEngine(results) {
                         'DNS servers are in a different region from user',
                         `Your DNS servers (${dnsNames}) appear to be in the "${dnsRegion.toUpperCase()}" region, but you are located in ${userCountry}. `
                         + 'Client DNS resolves world.relay.avd.microsoft.com via Azure Traffic Manager, which returns a TURN relay based on DNS resolver location. '
-                        + 'However, the actual RDP session TURN relay is assigned by the RDP gateway via CRLB anycast routing based on network proximity — not client DNS. '
+                        + 'However, the actual Direct Stream session TURN relay is assigned by the Direct Stream gateway via CRLB anycast routing based on network proximity — not client DNS. '
                         + 'This DNS mismatch does not affect session quality, but indicates your DNS resolvers are not local to the user.',
                         'This is informational — session TURN relay selection is not affected. If other ATM-routed services are impacted, consider using DNS resolvers local to the user, or public resolvers with EDNS Client Subnet support.'));
                 }
@@ -1145,7 +1145,7 @@ function runAnalysisEngine(results) {
                     `Scanner resolved TURN relay to: ${turnLoc.resultValue}\n`
                     + `Browser resolved TURN relay to: ${browserRegion} region\n`
                     + 'This happens when the scanner uses corporate DNS (via VPN) while the browser resolves via a local SWG/proxy. '
-                    + 'However, the actual RDP session TURN relay is assigned by the RDP gateway via CRLB anycast — not by client DNS resolution. '
+                    + 'However, the actual Direct Stream session TURN relay is assigned by the Direct Stream gateway via CRLB anycast — not by client DNS resolution. '
                     + 'This mismatch indicates different DNS paths but does not affect session TURN relay selection.',
                     'This is informational. The session TURN relay is correctly assigned regardless of client DNS. The mismatch indicates different DNS resolver paths between the scanner (OS DNS) and browser (SWG/local DNS).'));
             }
@@ -1191,16 +1191,16 @@ function runAnalysisEngine(results) {
                 ? `${vendor.name} appears in the intercepted certificate chain.`
                 : `The TLS test detected interception; ${vendor.name} is on the HTTPS egress path (B-LE-02). Vendor attribution is inferred from the ISP string, not proven by the certificate chain — the inspector could be a different device on the path.`;
             const title = vendorInChain
-                ? `${vendor.name} is TLS-inspecting W365 RDP traffic`
+                ? `${vendor.name} is TLS-inspecting W365 Direct Stream traffic`
                 : `Possible TLS inspection by ${vendor.name} (vendor inferred from ISP)`;
             findings.push(finding(SEV.CRITICAL,
                 title,
-                `${evidenceNote} Microsoft does not support TLS inspection of RDP traffic — it adds latency and jitter with no security benefit, since RDP uses nested TLS encryption.`,
+                `${evidenceNote} Microsoft does not support TLS inspection of Direct Stream traffic — it adds latency and jitter with no security benefit, since Direct Stream uses nested TLS encryption.`,
                 vendor.guide));
         } else {
             // TLS inspection confirmed but vendor unidentified — still surface it
             findings.push(finding(SEV.CRITICAL,
-                'TLS inspection of W365 RDP traffic detected',
+                'TLS inspection of W365 Direct Stream traffic detected',
                 'A TLS-intercepting proxy is re-signing certificates for Windows 365 gateway and/or TURN relay connections. The specific vendor could not be identified from the certificate chain.',
                 'Identify the inspection device and add *.wvd.microsoft.com, *.infra.windows365.microsoft.com and turn.azure.com to its SSL bypass list.'));
         }

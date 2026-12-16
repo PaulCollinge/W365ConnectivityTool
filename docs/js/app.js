@@ -1974,7 +1974,7 @@ async function generateExportText() {
     if (egress27 && egress27.detailedInfo) {
         const eLine = egress27.detailedInfo.split('\n').find(l => l.trim().startsWith('Your egress location:'));
         const egressVal = eLine ? eLine.replace(/.*Your egress location:\s*/i, '').trim() : egress27.resultValue;
-        lines.push(`  RDP Egress:        ${egressVal}`);
+        lines.push(`  Direct Stream Egress:        ${egressVal}`);
         const gpsCoords = freshLoc ? { lat: Number(freshLoc.lat), lon: Number(freshLoc.lon) } : extractCoordinatesFromDetailedInfo(r('B-LE-01')?.detailedInfo);
         const egressCoords = extractCoordinatesFromDetailedInfo(egress27.detailedInfo, ['Egress coordinates:']);
         if (gpsCoords && egressCoords) {
@@ -1988,12 +1988,12 @@ async function generateExportText() {
             const locLine = gw09f.detailedInfo.split('\n').find(l => l.trim().startsWith('Your egress location:') || l.trim().startsWith('Your location:'));
             if (locLine) {
                 const egressVal = locLine.replace(/.*Your egress location:\s*/i, '').replace(/.*Your location:\s*/i, '').trim();
-                lines.push(`  RDP Egress:        ${egressVal}  (scanner GeoIP)`);
+                lines.push(`  Direct Stream Egress:        ${egressVal}  (scanner GeoIP)`);
             } else {
-                lines.push(`  RDP Egress:        (requires Local Scanner)`);
+                lines.push(`  Direct Stream Egress:        (requires Local Scanner)`);
             }
         } else {
-            lines.push(`  RDP Egress:        (requires Local Scanner)`);
+            lines.push(`  Direct Stream Egress:        (requires Local Scanner)`);
         }
     }
 
@@ -2028,7 +2028,7 @@ async function generateExportText() {
         // try to find TCP latency from L-TCP-04
         const gw04 = r('L-TCP-04');
         if (gw04 && gw04.detailedInfo) {
-            const tcpLine = gw04.detailedInfo.split('\n').find(l => l.includes('[RDP Gateway]'));
+            const tcpLine = gw04.detailedInfo.split('\n').find(l => gatewaySection.test(l));
             if (tcpLine) {
                 const latLine = gw04.detailedInfo.split('\n')
                     .slice(gw04.detailedInfo.split('\n').indexOf(tcpLine))
@@ -2039,9 +2039,9 @@ async function generateExportText() {
                 }
             }
         }
-        lines.push(`  RDP Gateway:       ${gwSummary}`);
+        lines.push(`  Direct Stream Gateway:       ${gwSummary}`);
     } else {
-        lines.push(`  RDP Gateway:       (requires Local Scanner)`);
+        lines.push(`  Direct Stream Gateway:       (requires Local Scanner)`);
     }
 
     // 5. TURN Relay Location & Latency (L-UDP-04 + L-UDP-03)
@@ -2134,7 +2134,7 @@ async function generateExportText() {
         }
     }
     if (tcpTls || tcpDns || tcpVpn || (reportHttpIp && reportStunIp)) {
-        lines.push(`  TCP-based RDP Path Optimisation:`);
+        lines.push(`  TCP-based Direct Stream Path Optimisation:`);
         if (tcpTls) {
             const icon = tcpTls.status === 'Passed' ? '✓' : '⚠';
             lines.push(`    ${icon} TLS Inspection:   ${tcpTls.resultValue}`);
@@ -2148,7 +2148,7 @@ async function generateExportText() {
             const httpLabel = formatGeoLabel(reportHttpCity, reportHttpCountry);
             const stunLabel = formatGeoLabel(reportStunCity, reportStunCountry);
             if (reportHttpIp === reportStunIp) {
-                lines.push(`    General HTTPS and STUN have the same public address; RDP routing is not established.`);
+                lines.push(`    General HTTPS and STUN have the same public address; Direct Stream routing is not established.`);
             } else if (reportIsDualStack) {
                 lines.push(`    ✓ Dual-stack:         IPv4 + IPv6 in use (HTTP via one, STUN via the other) — normal`);
                 lines.push(`                          HTTP: ${reportHttpIp}  ·  STUN: ${reportStunIp}`);
@@ -2157,18 +2157,18 @@ async function generateExportText() {
             } else if (reportTurnSplit) {
                 lines.push(`    ℹ Split-path:         stun.azure.com egresses differently from the W365 TURN relay path${reportSwgAgent ? ` (${reportSwgAgent} forwarding)` : ''}`);
                 lines.push(`                          HTTP: ${reportHttpIp} [${httpLabel}]  ·  W365 TURN: ${reportTurnIp}  ·  stun.azure.com: ${reportStunIp} [${stunLabel}]`);
-                lines.push(`                          stun.azure.com is not a Windows 365 range — the RDP path is unaffected by this split`);
+                lines.push(`                          stun.azure.com is not a Windows 365 range — the Direct Stream path is unaffected by this split`);
             } else if (reportIsSplitPath) {
                 lines.push(`    ℹ Split-path:         HTTP and UDP STUN exit in different countries/regions${reportSwgAgent ? ` (${reportSwgAgent} forwarding likely)` : ''}`);
                 lines.push(`                          HTTP: ${reportHttpIp} [${httpLabel}]  ·  STUN: ${reportStunIp} [${stunLabel}]`);
-                lines.push(`                          stun.azure.com is not a Windows 365 range — see TURN relay and Proxy/VPN/SWG results for the RDP path`);
+                lines.push(`                          stun.azure.com is not a Windows 365 range — see TURN relay and Proxy/VPN/SWG results for the Direct Stream path`);
             } else {
                 lines.push(`    ℹ Different egress:   HTTP and UDP exit via different IPs — no CGN hops or proxy detected`);
                 lines.push(`                          HTTP: ${reportHttpIp}  ·  STUN: ${reportStunIp}`);
             }
         }
     } else {
-        lines.push(`  TCP-based RDP Path Optimisation:  (requires Local Scanner or STUN test)`);
+        lines.push(`  TCP-based Direct Stream Path Optimisation:  (requires Local Scanner or STUN test)`);
     }
 
     lines.push('');
@@ -2213,7 +2213,7 @@ async function generateExportText() {
     }
 
     if (reportNatLine || turnTls || turnVpn || reportIsCgnat) {
-        lines.push(`  UDP-based RDP Path Optimisation:`);
+        lines.push(`  UDP-based Direct Stream Path Optimisation:`);
         if (reportNatLine) lines.push(reportNatLine);
         if (turnVpn && !turnVpn.pathEvidence) lines.push(`    TURN routing:        ${turnVpn.resultValue}`);
         if (turnTls) {
@@ -2228,17 +2228,17 @@ async function generateExportText() {
             if (isSymmetric) {
                 lines.push(`    ⚠ CGNAT:              Carrier-Grade NAT confirmed — Symmetric NAT`);
                 lines.push(`                          ${cgnEvidence}`);
-                lines.push(`                          STUN hole-punching unavailable; RDP Shortpath will use TURN relay`);
+                lines.push(`                          STUN hole-punching unavailable; Direct Stream Shortpath will use TURN relay`);
             } else if (natR && natR.status === 'Passed') {
                 lines.push(`    ✓ CGNAT:              Detected (${cgnEvidence}) but NAT mapping is Cone — STUN should work`);
             } else {
                 lines.push(`    ⚠ CGNAT:              Carrier-Grade NAT confirmed — may limit STUN connectivity`);
                 lines.push(`                          ${cgnEvidence}`);
-                lines.push(`                          RDP Shortpath may fall back to TURN relay`);
+                lines.push(`                          Direct Stream Shortpath may fall back to TURN relay`);
             }
         }
     } else {
-        lines.push(`  UDP-based RDP Path Optimisation:  (requires Local Scanner or STUN test)`);
+        lines.push(`  UDP-based Direct Stream Path Optimisation:  (requires Local Scanner or STUN test)`);
     }
 
     lines.push('');
@@ -3470,12 +3470,12 @@ async function updateKeyFindings(results) {
         const sub = gpsCoords && egressCoords
             ? `Device GPS → egress ${formatDistanceKmMi(haversineDistanceKm(gpsCoords.lat, gpsCoords.lon, egressCoords.lat, egressCoords.lon))}`
             : '';
-        if (val) add('kf-info', 'RDP Egress', flagImg(val) + esc(val), sub);
+        if (val) add('kf-info', 'Direct Stream Egress', flagImg(val) + esc(val), sub);
     } else if (gw09 && gw09.detailedInfo) {
         const locLine = gw09.detailedInfo.split('\n').find(l => l.trim().startsWith('Your egress location:') || l.trim().startsWith('Your location:'));
         if (locLine) {
             const val = locLine.replace(/.*Your egress location:\s*/i, '').replace(/.*Your location:\s*/i, '').trim();
-            add('kf-info', 'RDP Egress', flagImg(val) + esc(val));
+            add('kf-info', 'Direct Stream Egress', flagImg(val) + esc(val));
         }
     }
 
@@ -3519,7 +3519,7 @@ async function updateKeyFindings(results) {
         let latMs = '';
         if (gw04 && gw04.detailedInfo) {
             const lines = gw04.detailedInfo.split('\n');
-            const gwIdx = lines.findIndex(l => l.includes('[RDP Gateway]'));
+            const gwIdx = lines.findIndex(l => gatewaySection.test(l));
             if (gwIdx >= 0) {
                 const tcpLine = lines.slice(gwIdx).find(l => l.trim().match(/TCP connected in \d+ms/));
                 if (tcpLine) { const m = tcpLine.match(/(\d+)ms/); if (m) latMs = m[1] + 'ms TCP'; }
@@ -3534,7 +3534,7 @@ async function updateKeyFindings(results) {
             if (isNearby) parts[0] += ' ' + tag('pass', '✔ Nearby');
             else if (isFar) parts[0] += ' ' + tag('warn', '⚠ Far');
         }
-        add('kf-pass', 'RDP Gateway', parts[0], distVal && !distVal.includes('✔') && !distVal.includes('⚠') ? esc(distVal) : '');
+        add('kf-pass', 'Direct Stream Gateway', parts[0], distVal && !distVal.includes('✔') && !distVal.includes('⚠') ? esc(distVal) : '');
     }
 
     // ── 5. TURN Relay ──
@@ -3688,7 +3688,7 @@ async function updateKeyFindings(results) {
                 const turnSplit = !!turnReflexiveIp && turnReflexiveIp !== stunReflexiveIp
                     && isIpv6(turnReflexiveIp) === isIpv6(stunReflexiveIp);
                 const swgAgent = detectSwgForwardingAgent(results);
-                const stunNote = 'stun.azure.com is not a Windows 365 range — RDP/TURN routing is assessed by the TURN Relay and Proxy/VPN/SWG checks.';
+                const stunNote = 'stun.azure.com is not a Windows 365 range — Direct Stream/TURN routing is assessed by the TURN Relay and Proxy/VPN/SWG checks.';
 
                 // Order of evidence, strongest first. B-UDP-01 probes stun.azure.com, which
                 // RDP does not use, so no branch here is a session-quality issue on its own:
@@ -3701,7 +3701,7 @@ async function updateKeyFindings(results) {
                     const natVal = (natType?.resultValue || '').toLowerCase();
                     if (natVal.includes('symmetric')) {
                         add('kf-issue', 'CGNAT', 'Carrier-Grade NAT confirmed — Symmetric NAT',
-                            `Traceroute shows CGN hop(s): ${esc(cgnHops.join(', '))}. STUN hole-punching unavailable; RDP Shortpath will use TURN relay.`);
+                            `Traceroute shows CGN hop(s): ${esc(cgnHops.join(', '))}. STUN hole-punching unavailable; Direct Stream Shortpath will use TURN relay.`);
                     } else {
                         add('kf-info', 'CGNAT', 'Carrier-Grade NAT detected — NAT traversal still possible',
                             `Traceroute shows CGN hop(s): ${esc(cgnHops.join(', '))}. NAT mapping is Cone — Shortpath should work.`);
@@ -3717,12 +3717,12 @@ async function updateKeyFindings(results) {
                         (swgAgent
                             ? `${esc(swgAgent)} forwards stun.azure.com — W365 TURN path bypasses it`
                             : 'stun.azure.com takes a different path from the W365 TURN relay')
-                        + (rdpUdpDirect ? ' ' + tag('pass', 'RDP UDP unaffected') : ''),
+                        + (rdpUdpDirect ? ' ' + tag('pass', 'Direct Stream UDP unaffected') : ''),
                         `HTTP: ${esc(httpEgressIp)} [${esc(httpLoc)}] · W365 TURN: ${esc(turnReflexiveIp)} · stun.azure.com: ${esc(stunReflexiveIp)} [${esc(stunLoc)}] (${esc(stunOrg || 'unknown org')}). stun.azure.com is not a Windows 365 range.`);
                 } else if (httpProvider && !stunProvider) {
                     // SWG proxies HTTP only — UDP goes direct. Good for RDP Shortpath.
                     add('kf-pass', 'Split Routing',
-                        `${esc(httpProvider)} proxies HTTP — UDP bypasses proxy ` + tag('pass', 'RDP Shortpath OK'),
+                        `${esc(httpProvider)} proxies HTTP — UDP bypasses proxy ` + tag('pass', 'Direct Stream Shortpath OK'),
                         `HTTP: ${esc(httpEgressIp)} (${esc(httpOrg)}) · UDP: ${esc(stunReflexiveIp)} (${esc(stunOrg)})`);
                 } else if (swgAgent || stunProvider) {
                     add('kf-info', 'Split Routing',
@@ -3754,14 +3754,14 @@ async function updateKeyFindings(results) {
     }
 
     // ── 7. VPN / Proxy / SWG ──
-    const rdpOptLink = '<a href="https://learn.microsoft.com/en-us/windows-365/enterprise/optimization-of-rdp" target="_blank" rel="noopener">RDP optimization guide</a>';
+    const rdpOptLink = '<a href="https://learn.microsoft.com/en-us/windows-365/enterprise/optimization-of-rdp" target="_blank" rel="noopener">Direct Stream optimization guide</a>';
     const routingRows = rdpPathRows(Object.fromEntries(results.map(t => [t.id, t])));
     for (const row of routingRows) {
         const p = row.result.pathEvidence;
         const tcp = row.label.endsWith('TCP');
         const fields = p ? pathFields(p) : {};
         if (p && row.result.id === 'L-UDP-07') {
-            fields['Browser STUN (not RDP)'] = await browserStunContext(r('B-UDP-01'), p);
+            fields['Browser STUN (not Direct Stream)'] = await browserStunContext(r('B-UDP-01'), p);
         }
         const details = Object.entries(fields).filter(([key, value]) => value && key !== 'Assessment')
             .map(([key, value]) => `${key}: ${esc(value)}`);
@@ -3772,7 +3772,7 @@ async function updateKeyFindings(results) {
             `${details.join('<br>')}<br>${rdpOptLink}</details>`;
         const side = row.result.id.startsWith('L') ? 'Device' : 'Host';
         const provider = p?.turn?.organization?.replace(/^AS\d+\s*/i, '').trim();
-        const service = tcp ? 'the gateway that starts the remote session' : 'the relay that can carry the session over UDP';
+        const service = tcp ? 'the Direct Stream Gateway connection' : 'the TURN relay connection';
         let title = row.summary;
         let reason;
         switch (row.verdict) {
@@ -3780,13 +3780,13 @@ async function updateKeyFindings(results) {
             case 'Likely bypassed':
                 title = 'Appears direct';
                 reason = tcp
-                    ? 'Windows chose your regular network connection for the gateway test. The scanner did not select a proxy.'
-                    : `The scanner ${provider ? `used ${provider} to reach` : 'reached'} the server that can relay your remote session.` +
-                        (row.sameIp ? ' The relay and web tests used the same public IP address.' : '');
+                    ? 'The scanner reached the Direct Stream Gateway without selecting a VPN or proxy. This connection starts the remote session.'
+                    : `The scanner reached the TURN relay${provider ? ` via ${provider}` : ''}.` +
+                        (row.sameIp ? ' The TURN and web tests used the same public IP address.' : ' TURN can carry the session over UDP.');
                 break;
             case 'Confirmed proxy':
                 title = 'A proxy accepted the test connection';
-                reason = 'Ask your network team whether the remote desktop gateway should bypass this proxy.';
+                reason = 'Ask your network team whether the Direct Stream Gateway connection should bypass this proxy.';
                 break;
             case 'VPN adapter match':
                 title = 'A live connection matches a VPN adapter';
@@ -3818,11 +3818,11 @@ async function updateKeyFindings(results) {
                     : 'Run the latest scanner while connected. If the result is still unclear, ask your network team to check the connection logs.';
         }
         add(row.warning ? 'kf-issue' : row.direct ? 'kf-direct' : 'kf-path',
-            `${side} · ${tcp ? 'Initial connection' : 'Session relay'}`, esc(title),
+            `${side} · ${row.connection} connection`, esc(title),
             `<span class="kf-routing-reason">${esc(reason)}</span>${technical}`);
     }
     if (routingRows.length && r('17b')?.resultValue && !['NotRun', 'Skipped', 'Pending'].includes(r('17b').status)) {
-        add('kf-path', 'Recent RDP transport', esc(r('17b').resultValue), 'Recent events can include other sessions. Transport type alone does not establish VPN bypass.');
+        add('kf-path', 'Recent Direct Stream transport', esc(r('17b').resultValue), 'Recent events can include other sessions. Transport type alone does not establish VPN bypass.');
     }
     // ── 8. TLS Inspection ──
     const tlsTcp = r('L-TCP-06');
@@ -3928,11 +3928,11 @@ async function updateKeyFindings(results) {
     const rdpClient = r('L-LE-13');
     if (rdpClient && rdpClient.status !== 'NotRun' && rdpClient.status !== 'Pending') {
         if (rdpClient.status === 'Passed') {
-            add('kf-pass', 'RDP Client', esc(rdpClient.resultValue));
+            add('kf-pass', 'Direct Stream Client', esc(rdpClient.resultValue));
         } else if (rdpClient.status === 'Warning') {
-            add('kf-issue', 'RDP Client', esc(rdpClient.resultValue));
+            add('kf-issue', 'Direct Stream Client', esc(rdpClient.resultValue));
         } else {
-            add('kf-error', 'RDP Client', esc(rdpClient.resultValue));
+            add('kf-error', 'Direct Stream Client', esc(rdpClient.resultValue));
         }
     }
 
@@ -4007,7 +4007,7 @@ async function updateKeyFindings(results) {
         badgeCls = 'ok'; badgeIcon = 'ℹ';
         headline = 'No blocking issues detected';
         subline = routingRows.every(row => row.direct)
-            ? 'These tests suggest no routing changes are needed. Windows App may use different network rules.'
+            ? 'The Direct Stream tests found no signs of VPN or proxy routing. Windows App may use different network rules.'
             : 'The scanner could not confirm every route. Review the results below before changing network settings.';
     } else {
         badgeCls = 'ok'; badgeIcon = '✓';

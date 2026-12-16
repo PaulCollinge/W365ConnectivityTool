@@ -288,7 +288,7 @@
 
         <!-- Connectivity Map -->
         <div id="connectivity-map" class="connectivity-map hidden" role="region" aria-labelledby="map-heading" aria-describedby="map-a11y-summary">
-            <p id="map-a11y-summary" class="sr-only">End-to-end network path diagram: client device, local gateway, ISP, Microsoft Azure Front Door edge, RD Gateway, TURN relay, and DNS. Status for each hop is announced in the results list.</p>
+            <p id="map-a11y-summary" class="sr-only">End-to-end network path diagram: client device, local gateway, ISP, Microsoft Azure Front Door edge, Direct Stream Gateway, TURN relay, and DNS. Status for each hop is announced in the results list.</p>
             <div class="map-header">
                 <span class="map-icon" aria-hidden="true">🔗</span>
                 <h2 id="map-heading">Connectivity Path</h2>
@@ -523,7 +523,7 @@
                 <div class="map-card map-g-rdgw" id="map-rdgw">
                     <div class="map-card-accent" id="map-rdgw-accent"></div>
                     <div class="map-card-body">
-                        <div class="map-card-title"><span class="map-emoji">🖥</span> RD Gateway <span class="map-proto-label">TCP RDP</span></div>
+                        <div class="map-card-title"><span class="map-emoji">🖥</span> Gateway <span class="map-proto-label">TCP 443</span></div>
                         <div class="map-card-detail" id="map-rdgw-detail">Awaiting results...</div>
                         <div class="map-card-badges">
                             <div class="map-card-badge hidden" id="map-rdgw-loc-badge"></div>
@@ -536,7 +536,7 @@
                 <div class="map-card map-g-turn" id="map-turn">
                     <div class="map-card-accent" id="map-turn-accent"></div>
                     <div class="map-card-body">
-                        <div class="map-card-title"><span class="map-emoji">🔄</span> TURN Relay <span class="map-proto-label">UDP RDP</span></div>
+                        <div class="map-card-title"><span class="map-emoji">🔄</span> TURN Relay <span class="map-proto-label">UDP 3478</span></div>
                         <div class="map-card-detail" id="map-turn-detail">Awaiting results...</div>
                         <div class="map-card-badges">
                             <div class="map-turn-side hidden" id="map-turn-client-side">
@@ -662,7 +662,7 @@
 
                 <!-- Internet egress branch: visually shows the SEPARATE general-internet path
                      from Azure Network. Connector + card; hidden by default and only revealed
-                     when JS detects a SASE/proxy ISP on C-LE-02 with a clean RDP route-table check. -->
+                     when JS detects a SASE/proxy ISP on C-LE-02 with a clean Direct Stream route-table check. -->
                 <div class="map-internet-connector map-g-internet-line hidden" id="map-internet-line">
                     <div class="map-vline"></div><span class="map-internet-arw">▾</span>
                 </div>
@@ -783,7 +783,7 @@
             <div class="map-legend">
                 <div class="legend-lines">
                     <div class="legend-item"><span class="legend-line line-afd"></span><span class="legend-label">TCP 443 → AFD Edge</span></div>
-                    <div class="legend-item"><span class="legend-line line-rdgw"></span><span class="legend-label">TCP 443 → RD Gateway</span></div>
+                    <div class="legend-item"><span class="legend-line line-rdgw"></span><span class="legend-label">TCP 443 → Direct Stream Gateway</span></div>
                     <div class="legend-item"><span class="legend-line line-turn"></span><span class="legend-label">UDP 3478 → TURN Relay (shortpath)</span></div>
                 </div>
                 <div class="legend-badges">
@@ -915,7 +915,7 @@
                     <span class="category-icon" aria-hidden="true">
                         <svg width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M7 11l-3 3a2.5 2.5 0 01-3.5-3.5l3-3M11 7l3-3a2.5 2.5 0 013.5 3.5l-3 3M6 12l6-6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
                     </span>
-                    <h2>TCP Based RDP Connectivity</h2>
+                    <h2>Direct Stream Gateway connectivity (TCP)</h2>
                     <span class="category-badge" id="badge-tcp"></span>
                 </div>
                 <div class="test-list" id="tests-tcp"></div>
@@ -927,7 +927,7 @@
                     <span class="category-icon" aria-hidden="true">
                         <svg width="18" height="18" viewBox="0 0 18 18" fill="none"><path d="M10 1L3 10h5l-2 7 7-9h-5l2-7z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
                     </span>
-                    <h2>UDP Based RDP Connectivity</h2>
+                    <h2>Direct Stream Shortpath and TURN connectivity (UDP)</h2>
                     <span class="category-badge" id="badge-udp"></span>
                 </div>
                 <div class="test-list" id="tests-udp"></div>
@@ -1019,7 +1019,7 @@
                 <span class="footer-sep">·</span>
                 <a href="https://forms.cloud.microsoft/Pages/ResponsePage.aspx?id=v4j5cvGGr0GRqy180BHbR_4Hfn4E7x5MrD4K8pxyk8ZUMjY4RkJBUVA2WFBYU0w5S1lOWUM1Mlc4Ui4u" target="_blank" rel="noopener">Send Feedback</a>
                 <span class="footer-sep">·</span>
-                <span class="footer-build" title="Static dashboard build">Build v106</span>
+                <span class="footer-build" title="Static dashboard build">Build v107</span>
             </div>
         </div>
     </footer>
@@ -1078,11 +1078,11 @@
     })();
     </script>
     <script src="js/config.js?v=308"></script>
-    <script src="js/browser-tests.js?v=317"></script>
+    <script src="js/browser-tests.js?v=318"></script>
     <script src="js/ui.js?v=308"></script>
-    <script src="js/map.js?v=318"></script>
-    <script src="js/ai-analysis.js?v=310"></script>
-    <script src="js/app.js?v=320"></script>
+    <script src="js/map.js?v=319"></script>
+    <script src="js/ai-analysis.js?v=311"></script>
+    <script src="js/app.js?v=321"></script>
     <script src="js/watch.js?v=308"></script>
 </body>
 </html>

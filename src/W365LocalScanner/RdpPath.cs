@@ -101,7 +101,7 @@ partial class Program
         var tests = new[] { _gatewayPath, _relayPath };
         return Task.FromResult(new TestResult
         {
-            Id = id, Name = "RDP path summary", Category = category,
+            Id = id, Name = "Direct Stream path summary", Category = category,
             Status = tests.Any(t => t?.Status == "Warning") ? "Warning" :
                 tests.All(t => t?.Status == "Passed") ? "Passed" : "Info",
             ResultValue = $"TCP: {_gatewayPath?.PathEvidence?.Verdict ?? "Not tested"}; UDP: {_relayPath?.PathEvidence?.Verdict ?? "Not tested"}",
@@ -201,7 +201,7 @@ partial class Program
             "Unknown" or "Not tested" => "Info",
             _ => "Warning"
         };
-        var scope = path.Scope == "Live" ? "Live RDP gateway socket" : path.Endpoint == null && path.ConnectAccepted != true ? "Windows routing assessment" :
+        var scope = path.Scope == "Live" ? "Live Direct Stream gateway socket" : path.Endpoint == null && path.ConnectAccepted != true ? "Windows routing assessment" :
             udp ? "TURN UDP 3478 probe" : "Gateway TCP 443 probe";
         result.ResultValue = $"{scope}: {path.Verdict} (local route: {path.Route})";
         result.DetailedInfo = path.Describe();

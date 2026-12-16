@@ -47,6 +47,12 @@ function createMap(dashboard) {
         updateDns(results) { context.updateMapDnsCard(results); },
         updateSecurity(results) { context.updateMapSecurityBar(results); },
         paths(lookup) { return context.rdpPathRows(lookup); },
+        gateway(detail) {
+            return {
+                ms: vm.runInContext(`extractMsFromSection(${JSON.stringify(detail)}, gatewaySection, false)`, context),
+                location: context.extractRdGwLocationWithProximity(detail).location
+            };
+        },
         analyse(results) {
             vm.runInContext(readFileSync(path.join(root, 'js', 'ai-analysis.js'), 'utf8'), context);
             return context.runAnalysisEngine(results).findings;
@@ -59,6 +65,14 @@ function createMap(dashboard) {
         classes(id) { return elements.get(`map-turn-${id}`).className; }
     };
 }
+
+test('main: read gateway latency and region from both Direct Stream and legacy RDP scans', () => {
+    const map = createMap('');
+    for (const name of ['Direct Stream', 'RDP']) {
+        const detail = `frontdoor:443 [AFD]\n  TCP connected in 8ms\n  gateway:443 [${name} Gateway]\n  TCP connected in 21ms\n═══ Actual ${name} Gateway (Unicast) ═══\n    Location: UK South`;
+        assert.deepEqual(map.gateway(detail), { ms: 21, location: 'UK South' });
+    }
+});
 
 test('main: report physical routes and matching egress without claiming session bypass', () => {
     const evidence = { verdict: 'Unknown', route: 'Physical', components: ['WireGuard'] };

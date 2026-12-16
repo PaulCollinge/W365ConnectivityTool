@@ -5,6 +5,8 @@
 // Most recent results array, captured so the upstream-tunnel indicator can be
 // re-evaluated after the ISP card's async GeoIP fallback resolves the distance.
 let _lastMapResults = null;
+// Scans before 1.16.1 use the former Gateway heading.
+const gatewaySection = /\[(?:Direct Stream|RDP) Gateway\]/i;
 
 function updateConnectivityMap(results) {
     const lookup = {};
@@ -166,7 +168,7 @@ function _resolveCountryCodeInner(locationStr) {
     const bare = locationStr.trim();
     if (/^[A-Z]{2,5}$/.test(bare) && AFD_POP_TO_COUNTRY[bare]) return AFD_POP_TO_COUNTRY[bare];
     // 3. Strip common prefixes and trailing IPs
-    let clean = locationStr.replace(/^(?:TURN relay|RDP Gateway|Gateway|AFD Edge|AFD PoP):\s*/i, '').trim();
+    let clean = locationStr.replace(/^(?:TURN relay|Direct Stream Gateway|RDP Gateway|Gateway|AFD Edge|AFD PoP):\s*/i, '').trim();
     clean = clean.replace(/\s*\([\d.]+\)\s*$/, '').trim();
     const lower = clean.toLowerCase();
     if (AZURE_REGION_TO_COUNTRY[lower]) return AZURE_REGION_TO_COUNTRY[lower];
@@ -1373,7 +1375,7 @@ function updateMapRdGwCard(lookup) {
     // PsPing would show) out of the structured detailedInfo and disallow the
     // duration fallback.
     const cpcRdgwMs = extractMs(cpcLat, {
-        section: /\[RDP Gateway\]/i,
+        section: gatewaySection,
         prefer: 'tcp',
         allowDuration: false
     });
@@ -1574,7 +1576,7 @@ function updateMapLatencyLabels(lookup) {
     let rdgwMs = null;
     if (tcp04 && tcp04.detailedInfo) {
         const lines = tcp04.detailedInfo.split('\n');
-        const gwIdx = lines.findIndex(l => l.includes('[RDP Gateway]'));
+        const gwIdx = lines.findIndex(l => gatewaySection.test(l));
         if (gwIdx >= 0) {
             for (let i = gwIdx; i < Math.min(gwIdx + 5, lines.length); i++) {
                 const m = lines[i].match(/TCP connected in (\d+)ms/);
@@ -1880,7 +1882,7 @@ function extractRdGwLocationWithProximity(detailedInfo) {
     // First check for Service Tags-sourced location in the RDP Gateway block
     // L-TCP-09 outputs "    Location: UK South" from Service Tags, and
     // "    GeoIP Location: Cardiff, GB" as supplementary. Prefer the non-GeoIP one.
-    const gwBlock = detailedInfo.match(/═══ Actual RDP Gateway[\s\S]*?(?=═══|$)/i);
+    const gwBlock = detailedInfo.match(/═══ Actual (?:Direct Stream|RDP) Gateway[\s\S]*?(?=═══|$)/i);
     if (gwBlock) {
         // Look for "Location:" that is NOT "GeoIP Location:"
         const stMatch = gwBlock[0].match(/^\s*Location:\s*([^\n\r]+)/m);
@@ -1949,7 +1951,7 @@ function detectSwgSplitEgress(lookup) {
         present: true,
         provider: name,
         label: `${name} · W365 bypasses`,
-        title: `A Secure Web Gateway / ZTNA agent (${name}) is forwarding some traffic, but the Windows 365 RDP/TURN ranges are correctly excluded — so W365 egresses directly. The route-table proxy check (L-TCP-07) cannot see WFP/DNS-based SWGs, which is why this would otherwise show "No VPN / SWG / Proxy".`
+        title: `A Secure Web Gateway / ZTNA agent (${name}) is forwarding some traffic, but the Windows 365 Direct Stream/TURN ranges are correctly excluded — so W365 egresses directly. The route-table proxy check (L-TCP-07) cannot see WFP/DNS-based SWGs, which is why this would otherwise show "No VPN / SWG / Proxy".`
     };
 }
 
@@ -1985,7 +1987,8 @@ function rdpPathRows(lookup) {
                     text = `${label}: Windows selected a physical adapter`;
                 }
             }
-            rows.push({ label, verdict, warning, result, text, sameIp, direct, summary });
+            const connection = protocol === 'TCP' ? 'Gateway' : 'TURN';
+            rows.push({ label, connection, verdict, warning, result, text, sameIp, direct, summary });
         }
     }
     return rows;
@@ -2060,7 +2063,7 @@ function updateMapSecurityBar(lookup) {
             const warn = paths.some(p => p.warning);
             badge.className = 'security-badge ' + (warn ? 'warn' : 'info');
             icon.textContent = warn ? '⚠' : 'ℹ';
-            text.textContent = paths.map(p => `${p.label}: ${p.summary}`).join(' · ');
+            text.textContent = paths.map(p => `${p.label.split(' ')[0]} ${p.connection}: ${p.summary}`).join(' · ');
             badge.title = paths.map(p => p.result.resultValue).join('\n');
         }
     } else if (swg.present && (!proxy || proxy.status === 'Passed' || proxy.status === 'NotRun')) {
@@ -2546,7 +2549,7 @@ function updateMapVpnOverlay(lookup) {
         const isSase = SASE_PROVIDERS.test(ispText);
         if (rdpPill) {
             rdpPill.className = 'map-path-pill path-rdp';
-            rdpPill.textContent = paths.length ? 'RDP: see routing evidence' : 'RDP: unverified';
+            rdpPill.textContent = paths.length ? 'Direct Stream: see routing evidence' : 'Direct Stream: unverified';
             rdpPill.title = paths.map(p => p.text).join('\n');
         }
         if (inetCard && inetLine) {
@@ -2561,7 +2564,7 @@ function updateMapVpnOverlay(lookup) {
                 if (inetAccent) inetAccent.style.background = 'linear-gradient(180deg, rgba(121,192,255,0.5), transparent)';
                 inetCard.classList.remove('hidden');
                 inetLine.classList.remove('hidden');
-                inetCard.title = `General HTTPS egress: ${provider}. This does not establish RDP routing.`;
+                inetCard.title = `General HTTPS egress: ${provider}. This does not establish Direct Stream routing.`;
             } else {
                 inetCard.classList.add('hidden');
                 inetLine.classList.add('hidden');
@@ -2581,7 +2584,7 @@ function updateMapVpnSummary(vpnDetected, vpnLabel, lookup) {
         el.replaceChildren(...paths.map(p => {
             const chip = document.createElement('span');
             chip.className = 'vpn-sum-chip' + (p.warning ? ' vpn-sum-chip-warn' : p.direct ? ' vpn-sum-chip-good' : '');
-            chip.textContent = `${p.label} ${p.label.endsWith('TCP') ? '443' : '3478'}: ${p.summary}`;
+            chip.textContent = `${p.label.split(' ')[0]} ${p.connection} (${p.label.endsWith('TCP') ? 'TCP 443' : 'UDP 3478'}): ${p.summary}`;
             chip.title = p.result.resultValue || p.text;
             return chip;
         }));

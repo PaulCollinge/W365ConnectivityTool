@@ -92,8 +92,8 @@ const ALL_TESTS = [
         category: 'local', source: 'local'
     },
     {
-        id: 'L-LE-11', name: 'RDP Group Policy Check',
-        description: 'Checks for GP/registry settings that disable UDP transport or restrict RDP (requires Local Scanner)',
+        id: 'L-LE-11', name: 'Direct Stream Group Policy Check',
+        description: 'Checks for GP/registry settings that disable UDP transport or restrict Direct Stream (requires Local Scanner)',
         category: 'local', source: 'local'
     },
     {
@@ -102,7 +102,7 @@ const ALL_TESTS = [
         category: 'local', source: 'local'
     },
     {
-        id: 'L-LE-13', name: 'RDP Client Version',
+        id: 'L-LE-13', name: 'Direct Stream Client Version',
         description: 'Checks installed Windows App / Remote Desktop client version and currency (requires Local Scanner)',
         category: 'local', source: 'local'
     },
@@ -131,7 +131,7 @@ const ALL_TESTS = [
     },
     {
         id: 'L-TCP-04', name: 'Gateway & Service Connectivity',
-        description: 'Tests AFD gateway discovery, RDP gateway reachability, RDWeb feed, and authentication endpoints (requires Local Scanner)',
+        description: 'Tests AFD gateway discovery, Direct Stream gateway reachability, RDWeb feed, and authentication endpoints (requires Local Scanner)',
         category: 'tcp', source: 'local'
     },
     {
@@ -156,7 +156,7 @@ const ALL_TESTS = [
     },
     {
         id: 'B-TCP-04', name: 'DNS & Routing Analysis',
-        description: 'DNS CNAME chain resolution and HTTPS timing to key RDP endpoints (for full ICMP traceroute, use Local Scanner)',
+        description: 'DNS CNAME chain resolution and HTTPS timing to key Direct Stream endpoints (for full ICMP traceroute, use Local Scanner)',
         category: 'tcp', source: 'browser', run: testNetworkPathTrace
     },
     {
@@ -214,13 +214,13 @@ const ALL_TESTS = [
 
     // ── Live Connection Diagnostics (requires desktop tool + active Cloud PC session) ──
     {
-        id: '17', name: 'Active RDP Session Detection',
-        description: 'Detects whether you are in a remote session or have RDP clients running',
+        id: '17', name: 'Active Direct Stream Session Detection',
+        description: 'Detects whether you are in a remote session or have Direct Stream clients running',
         category: 'cloud', source: 'local'
     },
     {
-        id: '17b', name: 'RDP Transport Protocol',
-        description: 'Identifies TCP vs UDP transport from RDP event logs and RemoteFX counters',
+        id: '17b', name: 'Direct Stream Transport Protocol',
+        description: 'Identifies TCP vs UDP transport from Direct Stream event logs and RemoteFX counters',
         category: 'cloud', source: 'local'
     },
     {
@@ -259,18 +259,18 @@ const ALL_TESTS = [
         category: 'cloud', source: 'local'
     },
     {
-        id: '25', name: 'RDP TLS Inspection',
-        description: 'Checks for TLS interception on RDP gateway — inspection is not supported and degrades performance',
+        id: '25', name: 'Direct Stream TLS Inspection',
+        description: 'Checks for TLS interception on Direct Stream gateway — inspection is not supported and degrades performance',
         category: 'cloud', source: 'local'
     },
     {
-        id: '26', name: 'RDP Traffic Routing',
-        description: 'Validates that RDP traffic bypasses VPN, proxy, and SWG tunnels for optimal performance',
+        id: '26', name: 'Direct Stream Traffic Routing',
+        description: 'Checks whether Direct Stream Gateway and TURN connections appear to bypass a VPN, proxy or secure web gateway',
         category: 'cloud', source: 'local'
     },
     {
-        id: '27', name: 'RDP Local Egress',
-        description: 'Checks that RDP traffic egresses locally to the nearest W365 gateway',
+        id: '27', name: 'Direct Stream Local Egress',
+        description: 'Checks that Direct Stream traffic egresses locally to the nearest W365 gateway',
         category: 'cloud', source: 'local'
     },
 
@@ -313,12 +313,12 @@ const ALL_TESTS = [
     },
     {
         id: 'C-TCP-04', name: 'CPC Gateway Connectivity',
-        description: 'RD Gateway reachability from within the Cloud PC',
+        description: 'Direct Stream Gateway reachability from within the Cloud PC',
         category: 'cloudpc', source: 'cloudpc'
     },
     {
         id: 'C-TCP-05', name: 'CPC DNS CNAME Chain',
-        description: 'DNS resolution chain for RD Gateway from the Cloud PC',
+        description: 'DNS resolution chain for Direct Stream Gateway from the Cloud PC',
         category: 'cloudpc', source: 'cloudpc'
     },
     {
@@ -338,11 +338,11 @@ const ALL_TESTS = [
     },
     {
         id: 'C-TCP-09', name: 'CPC Gateway Used',
-        description: 'Identifies the actual RD Gateway endpoint used by the Cloud PC',
+        description: 'Identifies the actual Direct Stream Gateway endpoint used by the Cloud PC',
         category: 'cloudpc', source: 'cloudpc'
     },
     {
-        id: 'C-NET-02', name: 'CPC RDP Egress Check',
+        id: 'C-NET-02', name: 'CPC Direct Stream Egress Check',
         description: 'Summarises gateway TCP and TURN UDP routing evidence on the host',
         category: 'cloudpc', source: 'cloudpc'
     },
@@ -363,7 +363,7 @@ const ALL_TESTS = [
     },
     {
         id: 'C-LE-04', name: 'Shortpath Managed Config',
-        description: 'Checks RDP Shortpath for managed networks prerequisites: registry, UDP 3390 listener, firewall, and ICE/STUN OS support (requires Local Scanner on session host). Note: UDP 3390 is RDP Shortpath for managed networks only \u2014 optional and not used by most W365 deployments, which rely on public Shortpath (UDP 3478) or TCP fallback.',
+        description: 'Checks Direct Stream Shortpath for managed networks prerequisites: registry, UDP 3390 listener, firewall, and ICE/STUN OS support (requires Local Scanner on session host). Note: UDP 3390 is Direct Stream Shortpath for managed networks only \u2014 optional and not used by most W365 deployments, which rely on public Shortpath (UDP 3478) or TCP fallback.',
         category: 'cloudpc', source: 'cloudpc'
     },
 
@@ -852,7 +852,7 @@ function classifyNetworkType(isp, org) {
     if (satPatterns.some(p => combined.includes(p))) {
         return {
             type: 'Satellite Internet',
-            warning: 'Satellite connections have 500-800ms+ latency. RDP sessions will be noticeably laggy and UDP Shortpath may not work reliably.',
+            warning: 'Satellite connections have 500-800ms+ latency. Direct Stream sessions will be noticeably laggy and UDP Shortpath may not work reliably.',
             severity: 'warn',
             remediation: 'Consider using a wired broadband or cellular connection for interactive Cloud PC sessions.'
         };
@@ -867,7 +867,7 @@ function classifyNetworkType(isp, org) {
     if (aircraftPatterns.some(p => combined.includes(p))) {
         return {
             type: 'Aircraft WiFi',
-            warning: 'Aircraft WiFi uses satellite backhaul with 600ms+ latency, packet loss, and bandwidth caps. RDP will be severely degraded.',
+            warning: 'Aircraft WiFi uses satellite backhaul with 600ms+ latency, packet loss, and bandwidth caps. Direct Stream will be severely degraded.',
             severity: 'fail',
             remediation: 'Aircraft WiFi is not suitable for interactive Cloud PC sessions. Wait for ground connectivity.'
         };
@@ -890,7 +890,7 @@ function classifyNetworkType(isp, org) {
     if (hotelPatterns.some(p => combined.includes(p))) {
         return {
             type: 'Hotel/Guest WiFi',
-            warning: 'Hotel/guest WiFi may have bandwidth caps, high latency, or blocking of UDP traffic needed for RDP Shortpath.',
+            warning: 'Hotel/guest WiFi may have bandwidth caps, high latency, or blocking of UDP traffic needed for Direct Stream Shortpath.',
             severity: 'warn'
         };
     }
@@ -1413,7 +1413,7 @@ async function testTurnReachability(test) {
                 'No response from TURN relay on UDP 3478',
                 `Only host candidates were gathered \u2014 the TURN relay host (${relayHost}) did not answer a ` +
                 `STUN binding on UDP ${relayPort}. This usually means UDP 3478 to the relay is blocked ` +
-                `(firewall, proxy/SWG, or UDP-stripping NAT), which forces RDP Shortpath onto the TCP path ` +
+                `(firewall, proxy/SWG, or UDP-stripping NAT), which forces Direct Stream Shortpath onto the TCP path ` +
                 `and degrades the Cloud PC experience. Some enterprise networks also drop unauthenticated ` +
                 `STUN to the relay while permitting credentialed TURN, so confirm with the Local Scanner ` +
                 `(L-UDP-03 raw UDP probe).\n\nICE candidates:\n${candidateList}${footer}`,
@@ -1423,7 +1423,7 @@ async function testTurnReachability(test) {
         return makeResult(test, 'Failed',
             'No ICE candidates gathered \u2014 UDP path blocked',
             `WebRTC ICE gathering produced no candidates at all, so UDP connectivity to the TURN relay ` +
-            `(${relayHost}:${relayPort}) could not be established. RDP Shortpath (UDP) will be unavailable ` +
+            `(${relayHost}:${relayPort}) could not be established. Direct Stream Shortpath (UDP) will be unavailable ` +
             `and the session will fall back to TCP. Confirm with the Local Scanner (L-UDP-03).${footer}`,
             duration, EndpointConfig.docs.turnRelay);
     } catch (e) {
@@ -1525,7 +1525,7 @@ async function testNatType(test) {
             detail += `Public IP${reflexIPs.length > 1 ? 's' : ''}: ${reflexIPs.join(', ')}\n`;
             detail += `Reflexive endpoints: ${reflexEPs.length}\n\n`;
             detail += 'STUN binding succeeded — UDP connectivity confirmed.\n' +
-                'RDP Shortpath (UDP) should be available.\n\n';
+                'Direct Stream Shortpath (UDP) should be available.\n\n';
 
             detail += 'NAT type reference:\n' +
                 '  Full Cone           — Any host can send to the mapped port             ✓ Shortpath\n' +
@@ -1702,9 +1702,9 @@ function identifyMicrosoftIp(ip) {
         const region = lookupGatewayRegion(ip);
         if (region) {
             const friendly = getAzureRegionFriendlyName(region);
-            return friendly ? `[RDP Gateway — ${friendly}]` : `[RDP Gateway — ${region}]`;
+            return friendly ? `[Direct Stream Gateway — ${friendly}]` : `[Direct Stream Gateway — ${region}]`;
         }
-        return '[RDP Gateway range]';
+        return '[Direct Stream Gateway range]';
     }
     if (a === 40 && (b & 0xC0) === 64) return '[Azure]';
     if (a === 20) return '[Azure]';
@@ -1730,7 +1730,7 @@ async function testNetworkPathTrace(test) {
     lines.push('');
 
     const targets = [
-        { host: 'afdfp-rdgateway-r1.wvd.microsoft.com', label: 'RDP Gateway (AFD)' },
+        { host: 'afdfp-rdgateway-r1.wvd.microsoft.com', label: 'Direct Stream Gateway (AFD)' },
         { host: 'rdweb.wvd.microsoft.com',               label: 'AVD Web Access' },
         { host: 'client.wvd.microsoft.com',               label: 'AVD Client Service' },
         { host: 'login.microsoftonline.com',              label: 'Authentication' },
